@@ -1,0 +1,37 @@
+[project]
+name = "backend"
+version = "0.1.0"
+description = ""
+authors = [
+    {name = "龙定昌",email = "1853717520@qq.com"}
+]
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi (>=0.136.3,<0.137.0)",
+    "uvicorn[standard] (>=0.49.0,<0.50.0)",
+    "pyyaml (>=6.0.3,<7.0.0)",
+    "pydantic (>=2.13.4,<3.0.0)",
+    "apscheduler (>=3.11.2,<4.0.0)"
+]
+
+[tool.poetry]
+packages = [
+    {include = "domain", from = "src"},
+    {include = "agents", from = "src"},
+    {include = "strategies", from = "src"},
+    {include = "infrastructure", from = "src"},
+    {include = "api", from = "src"},
+    {include = "utils", from = "src"},
+]
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
+
+[dependency-groups]
+dev = [
+    "pytest (>=9.0.3,<10.0.0)",
+    "pytest-asyncio (>=1.4.0,<2.0.0)",
+    "structlog (>=25.5.0,<26.0.0)"
+]

@@ -1,0 +1,44 @@
+# ============================================================
+#  AI Agent 工业生产优化系统 — MVP 演示配置
+# ============================================================
+#  版本: v3.0 (课程设计版)
+#  加载: yaml.safe_load(open("config/demo_config.yaml"))
+#  切换场景: 修改 simulator.profile 或 ai.adapter 字段后重启即可
+
+# —— 产线拓扑 ——
+factory:
+  name: "SMT示范产线"
+  stations:
+    - id: "ST-01"
+      name: "锡膏印刷"
+      standard_cycle_time: 25    # 秒/件
+      buffer_capacity: 10        # 件
+    - id: "ST-02"
+      name: "高速贴片"
+      standard_cycle_time: 30
+      buffer_capacity: 5
+    - id: "ST-03"
+      name: "回流焊"
+      standard_cycle_time: 28
+      buffer_capacity: 8
+
+# —— 监控配置 ——
+monitor:
+  cron: "*/30 * * * * *"         # 每 30 秒执行
+  thresholds:
+    oee_warn: 0.85
+    oee_critical: 0.70
+    defect_rate_warn: 0.02       # 2%
+    defect_rate_critical: 0.05   # 5%
+    wip_ratio_warn: 0.8          # 在制品 / 缓冲区容量
+  cooldown_seconds: 900          # 同一工位同类型告警冷却 15 分钟
+
+# —— 模拟器配置 ——
+simulator:
+  profile: "bottleneck-scenario"  # normal-operation | bottleneck-scenario
+  seed: 42
+  tick_interval: 30               # 数据生成间隔（秒）
+
+# —— AI 适配器 ——
+ai:
+  adapter: "mock"                 # mock | tongyi | wenxin
