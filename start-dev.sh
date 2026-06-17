@@ -8,6 +8,12 @@
 # ===================================================
 set -e
 
+# ── 确保 Node.js 在 PATH 上 ──
+export PATH="$PATH:/c/Program Files/nodejs"
+
+# ── 修复 Windows GBK 编码问题 ──
+export PYTHONIOENCODING=utf-8
+
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 
 echo "╔══════════════════════════════════════════════╗"

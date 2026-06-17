@@ -1,0 +1,226 @@
+"""ProductionSimulator —— 产线数据模拟器（替代真实 MES/SCADA）。
+
+Phase 2 核心组件，实现 DataSource 接口，每 tick_interval 秒生成
+各工位的 MetricsSnapshot，并通过 EventBus 发布 MetricsCollected 事件。
+
+支持的场景:
+- normal-operation: 所有工位正常运行
+- bottleneck-scenario: ST-02（高速贴片）成为瓶颈，OEE 和吞吐量下降
+"""
+
+import logging
+import random
+from datetime import datetime, timezone
+
+from domain.value_objects.metrics_snapshot import MetricsSnapshot
+from domain.events.domain_events import MetricsCollected
+from infrastructure.datasource.base import DataSource
+from infrastructure.persistence.in_memory_store import metrics_store
+from infrastructure.config.config_engine import ConfigEngine
+
+logger = logging.getLogger(__name__)
+
+
+# ============================================================
+#  场景定义
+# ============================================================
+
+SCENARIO_PROFILES = {
+    "normal-operation": {
+        "description": "所有工位正常运行",
+        "station_overrides": {},
+    },
+    "bottleneck-scenario": {
+        "description": "ST-02 (高速贴片) 性能下降，成为产线瓶颈",
+        "station_overrides": {
+            "ST-02": {
+                "oee_range": (0.55, 0.72),         # 正常情况下 0.85~0.98
+                "throughput_factor": 0.6,           # 吞吐量降至正常的 60%
+                "defect_rate_range": (0.03, 0.08),  # 不良率升高
+            },
+        },
+    },
+}
+
+
+# ============================================================
+#  ProductionSimulator
+# ============================================================
+
+class ProductionSimulator(DataSource):
+    """产线数据模拟器。
+
+    每 tick() 调用生成一轮工位指标，写入 metrics_store 并发布事件。
+    不依赖外部系统，使用随机数 + 场景配置生成合理的数据分布。
+    """
+
+    def __init__(
+        self,
+        config_engine: ConfigEngine,
+        event_bus,  # EventBus（避免循环导入，不写类型注解）
+        seed: int | None = None,
+    ):
+        super().__init__(name="ProductionSimulator")
+        self._config = config_engine
+        self._event_bus = event_bus
+
+        # 工位配置
+        self._station_configs: list[dict] = []
+        self._load_station_configs()
+
+        # 场景
+        profile_name = config_engine.get("simulator", "profile", default="normal-operation")
+        self._profile = SCENARIO_PROFILES.get(profile_name, SCENARIO_PROFILES["normal-operation"])
+        logger.info("Simulator profile: %s — %s", profile_name, self._profile["description"])
+
+        # 随机数生成器
+        self._rng = random.Random(seed if seed is not None else config_engine.get("simulator", "seed", default=42))
+
+        # 阈值配置
+        self._thresholds = config_engine.get("monitor", "thresholds", default={})
+
+    def _load_station_configs(self) -> None:
+        """从配置加载工位定义。"""
+        stations = self._config.get("factory", "stations", default=[])
+        for st in stations:
+            self._station_configs.append({
+                "id": st.get("id", ""),
+                "name": st.get("name", ""),
+                "standard_cycle_time": st.get("standard_cycle_time", 30),
+                "buffer_capacity": st.get("buffer_capacity", 10),
+            })
+        logger.info("Loaded %d stations from config", len(self._station_configs))
+
+    # ============================================================
+    #  tick() —— 由 APScheduler 定时调用
+    # ============================================================
+
+    async def tick(self) -> list[MetricsSnapshot]:
+        """生成一轮工位指标数据。
+
+        1. 为每个工位生成 MetricsSnapshot
+        2. 写入 metrics_store
+        3. 发布 MetricsCollected 事件
+        返回生成的快照列表。
+        """
+        snapshots: list[MetricsSnapshot] = []
+
+        for st_cfg in self._station_configs:
+            snapshot = self._generate_snapshot(st_cfg)
+            snapshots.append(snapshot)
+
+            # 写入全局指标存储
+            metrics_store.save(snapshot.node_id, snapshot)
+            metrics_store.append_history(snapshot.node_id, snapshot)
+
+            # —— 为每个工位发布独立的 MetricsCollected 事件（包含完整指标） ——
+            await self._event_bus.publish(MetricsCollected(
+                source="ProductionSimulator",
+                payload={
+                    "nodeId": snapshot.node_id,
+                    "timestamp": snapshot.timestamp.isoformat(),
+                    "oee": snapshot.oee,
+                    "throughput": snapshot.throughput,
+                    "utilization": snapshot.utilization,
+                    "defectRate": snapshot.defect_rate,
+                    "wip": snapshot.wip,
+                },
+            ))
+
+        logger.debug("Tick: %d snapshots published", len(snapshots))
+        return snapshots
+
+    def _generate_snapshot(self, st_cfg: dict) -> MetricsSnapshot:
+        """为单个工位生成指标快照。"""
+        station_id = st_cfg["id"]
+        overrides = self._profile.get("station_overrides", {}).get(station_id, {})
+
+        # OEE 正常范围 0.85~0.98，场景可覆盖
+        oee_range = overrides.get("oee_range", (0.85, 0.98))
+        oee = round(self._rng.uniform(*oee_range), 4)
+
+        # 利用率 正常范围 0.80~0.98
+        utilization = round(self._rng.uniform(0.80, 0.98), 4)
+
+        # 吞吐量 = 3600 / cycle_time * utilization * (1 - defect_rate)
+        cycle_time = st_cfg["standard_cycle_time"]
+        base_throughput = 3600 / cycle_time
+        tf = overrides.get("throughput_factor", 1.0)
+        throughput = round(base_throughput * utilization * tf, 1)
+
+        # 不良率 正常范围 0.5%~2.5%
+        dr_range = overrides.get("defect_rate_range", (0.005, 0.025))
+        defect_rate = round(self._rng.uniform(*dr_range), 4)
+
+        # 在制品 WIP: buffer_capacity * 随机占用率
+        buffer_capacity = st_cfg["buffer_capacity"]
+        wip = self._rng.randint(0, buffer_capacity)
+
+        # 设备状态概率: 95% running, 3% idle, 2% maintenance
+        status_roll = self._rng.random()
+        if status_roll < 0.95:
+            machine_status = "running"
+        elif status_roll < 0.98:
+            machine_status = "idle"
+        else:
+            machine_status = "maintenance"
+
+        return MetricsSnapshot(
+            node_id=station_id,
+            timestamp=datetime.now(timezone.utc),
+            oee=oee,
+            throughput=throughput,
+            utilization=utilization,
+            defect_rate=defect_rate,
+            wip=wip,
+            cycle_time=cycle_time,
+            machine_status=machine_status,
+        )
+
+    # ============================================================
+    #  DataSource 接口实现
+    # ============================================================
+
+    async def get_latest_metrics(self, node_id: str) -> MetricsSnapshot:
+        """获取指定工位的最新指标。"""
+        snapshot = metrics_store.get_by_id(node_id)
+        if snapshot is None:
+            # 如果还没有数据，返回零值快照
+            st_cfg = next(
+                (s for s in self._station_configs if s["id"] == node_id),
+                None,
+            )
+            cycle_time = st_cfg["standard_cycle_time"] if st_cfg else 0.0
+            return MetricsSnapshot(
+                node_id=node_id,
+                oee=0.0, throughput=0.0, utilization=0.0,
+                defect_rate=0.0, wip=0, cycle_time=cycle_time,
+            )
+        return snapshot
+
+    async def get_all_metrics(self) -> dict[str, MetricsSnapshot]:
+        """获取所有工位的最新指标。"""
+        result: dict[str, MetricsSnapshot] = {}
+        for st_cfg in self._station_configs:
+            node_id = st_cfg["id"]
+            snapshot = await self.get_latest_metrics(node_id)
+            result[node_id] = snapshot
+        return result
+
+    async def get_historical_metrics(
+        self, node_id: str, limit: int = 100
+    ) -> list[MetricsSnapshot]:
+        """获取指定工位的历史指标序列。"""
+        return metrics_store.get_history(node_id, limit=limit)
+
+    # ============================================================
+    #  辅助
+    # ============================================================
+
+    @property
+    def station_count(self) -> int:
+        return len(self._station_configs)
+
+    @property
+    def station_ids(self) -> list[str]:
+        return [s["id"] for s in self._station_configs]

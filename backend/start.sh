@@ -16,6 +16,9 @@ if [ ! -d ".venv" ]; then
     exit 1
 fi
 
+# 修复 Windows GBK 编码问题
+export PYTHONIOENCODING=utf-8
+
 # 激活虚拟环境
 source .venv/Scripts/activate
 

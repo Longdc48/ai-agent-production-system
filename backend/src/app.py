@@ -1,15 +1,32 @@
 """FastAPI 应用工厂。
 
 创建和配置 FastAPI 实例: CORS、路由注册、WebSocket、lifespan。
+Phase 2: 在 lifespan 中启动 ProductionSimulator + MonitorAgent 调度。
 """
 
+import asyncio
+import logging
+import os
+import sys
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import AsyncGenerator
+
+# Fix Windows GBK encoding issues
+if sys.platform == "win32":
+    os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from infrastructure.event_bus.event_bus import EventBus
+from infrastructure.config.config_engine import ConfigEngine
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger(__name__)
 
 
 # ============================================================
@@ -18,6 +35,18 @@ from infrastructure.event_bus.event_bus import EventBus
 
 # EventBus 全局实例 —— Agent、WebSocket、Dashboard 共享
 event_bus = EventBus()
+
+# ConfigEngine 单例
+config_engine = ConfigEngine()
+
+
+# ============================================================
+#  Phase 2 组件（lifespan 中初始化）
+# ============================================================
+
+# 占位符，app.state 替代
+_simulator = None
+_monitor_agent = None
 
 
 # ============================================================
@@ -28,19 +57,119 @@ event_bus = EventBus()
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """应用生命周期管理。
 
-    启动: 加载配置、初始化连接
-    关闭: 清理资源
+    启动: 加载配置 → 初始化 Simulator/Agent → 启动 APScheduler
+    关闭: 停止调度器、清理资源
     """
-    # —— 启动 ——
-    # Post-MVP: 初始化 APScheduler、启动 ProductionSimulator
-    import logging
-    logging.basicConfig(level=logging.INFO)
-    logging.getLogger(__name__).info("App starting...")
+    global _simulator, _monitor_agent
+
+    # —— 启动阶段 ——
+    logger.info("=" * 60)
+    logger.info("Phase 2: 初始化 ProductionSimulator + MonitorAgent ...")
+    logger.info("=" * 60)
+
+    # 1. 加载配置
+    config_path = Path(__file__).parent.parent.parent / "config" / "demo_config.yaml"
+    config = config_engine.load(str(config_path))
+    logger.info("Config loaded: factory=%s, profile=%s",
+                config.get("factory", {}).get("name"),
+                config.get("simulator", {}).get("profile"))
+
+    # 2. 创建 ProductionSimulator
+    from infrastructure.datasource.production_simulator import ProductionSimulator
+    _simulator = ProductionSimulator(
+        config_engine=config_engine,
+        event_bus=event_bus,
+    )
+    logger.info("ProductionSimulator: %d stations — %s",
+                _simulator.station_count, _simulator.station_ids)
+
+    # 3. 创建 MockAdapter
+    thresholds = config_engine.get("monitor", "thresholds", default={})
+    from infrastructure.ai.mock_adapter import MockAdapter
+    mock_adapter = MockAdapter(thresholds=thresholds)
+
+    # 4. 创建 ThroughputDetector
+    from strategies.bottleneck.throughput_detector import ThroughputDetector
+    bottleneck_detector = ThroughputDetector(min_severity_threshold=0.05)
+
+    # 5. 创建 MonitorAgent
+    cooldown = config_engine.get("monitor", "cooldown_seconds", default=900)
+    from agents.monitor_agent import MonitorAgent
+    _monitor_agent = MonitorAgent(
+        agent_id="monitor-001",
+        data_source=_simulator,
+        ai_adapter=mock_adapter,
+        bottleneck_strategy=bottleneck_detector,
+        event_bus=event_bus,
+        thresholds=thresholds,
+        cooldown_seconds=cooldown,
+        timeout=30.0,
+    )
+    logger.info("MonitorAgent: id=%s, cooldown=%ds", _monitor_agent.agent_id, cooldown)
+
+    # 6. 启动 APScheduler 定时任务
+    from apscheduler.schedulers.asyncio import AsyncIOScheduler
+    scheduler = AsyncIOScheduler()
+
+    cron_expr = config_engine.get("monitor", "cron", default="*/30 * * * * *")
+    # APScheduler cron 表达式: second minute hour day month day_of_week
+    # 配置中的 "*/30 * * * * *" 需要映射到 APScheduler 格式
+    # 简化处理: 使用 interval 方式，每 30 秒执行
+    tick_interval = config_engine.get("simulator", "tick_interval", default=30)
+
+    async def monitor_cycle():
+        """定时监控周期: Simulator.tick() → MonitorAgent.execute()"""
+        try:
+            from agents.agent_context import AgentContext, TriggerType
+
+            # Step 1: 生成模拟数据
+            snapshots = await _simulator.tick()
+            logger.debug("Simulator tick: %d snapshots", len(snapshots))
+
+            # Step 2: MonitorAgent 执行认知循环
+            context = AgentContext(
+                agent_id="monitor-001",
+                trigger=TriggerType.CRON,
+                timeout=30.0,
+            )
+            result = await _monitor_agent.execute(context)
+            logger.debug(
+                "MonitorAgent: success=%s, alerts=%d, error=%s",
+                result.success,
+                result.decision.get("alert_count", 0),
+                result.error,
+            )
+        except Exception as exc:
+            logger.exception("Monitor cycle failed: %s", exc)
+
+    scheduler.add_job(
+        monitor_cycle,
+        "interval",
+        seconds=tick_interval,
+        id="monitor_cycle",
+        replace_existing=True,
+    )
+    scheduler.start()
+    logger.info("APScheduler started: interval=%ds", tick_interval)
+
+    # 立即执行第一次
+    asyncio.create_task(monitor_cycle())
+
+    # 存储到 app.state
+    app.state.simulator = _simulator
+    app.state.monitor_agent = _monitor_agent
+    app.state.scheduler = scheduler
+
+    logger.info("Phase 2 pipeline: Simulator → MonitorAgent → EventBus → Dashboard")
+    logger.info("App ready. Backend: http://localhost:8000")
 
     yield
 
-    # —— 关闭 ——
-    logging.getLogger(__name__).info("App shutting down...")
+    # —— 关闭阶段 ——
+    logger.info("Shutting down...")
+    if scheduler.running:
+        scheduler.shutdown(wait=False)
+    logger.info("App stopped.")
 
 
 # ============================================================
@@ -51,8 +180,8 @@ def create_app() -> FastAPI:
     """创建并配置 FastAPI 应用。"""
     app = FastAPI(
         title="AI Agent 工业生产优化系统",
-        description="MVP — MonitorAgent + MockAdapter + Dashboard",
-        version="0.1.0",
+        description="Phase 2 — MonitorAgent + ProductionSimulator + Dashboard",
+        version="0.2.0",
         lifespan=lifespan,
     )
 
@@ -72,46 +201,48 @@ def create_app() -> FastAPI:
     @app.get("/health")
     async def health_check():
         """健康检查端点。"""
-        return {"status": "ok", "version": "0.1.0"}
+        sim_count = _simulator.station_count if _simulator else 0
+        return {
+            "status": "ok",
+            "version": "0.2.0",
+            "phase": "Phase 2",
+            "stations": sim_count,
+            "events_published": len(event_bus.get_events()),
+        }
 
     # —— WebSocket 端点 ——
     from fastapi import WebSocket, WebSocketDisconnect
-    import json
-    import logging
-    logger = logging.getLogger(__name__)
 
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket):
         """WebSocket 端点 —— 将 EventBus 事件桥接至前端。
 
-        前端连接后，通过 subscribe 注册事件类型，
-        EventBus 发布事件时自动推送给匹配的前端客户端。
+        前端连接后，EventBus 发布事件时自动推送给匹配的前端客户端。
         """
         await ws.accept()
         logger.info("WebSocket client connected")
 
-        # 注册 EventBus 订阅: 将所有事件推送给前端
         async def forward_to_client(event):
             try:
                 await ws.send_json({
                     "type": event.event_type,
                     "payload": {
-                        "event_id": event.event_id,
+                        "eventId": event.event_id,
+                        "type": event.event_type,
                         "source": event.source,
                         "severity": event.severity,
+                        "timestamp": event.occurred_at.isoformat(),
                         **event.payload,
                     },
                 })
             except Exception:
-                pass  # 客户端断开时忽略
+                pass
 
         unsub = event_bus.subscribe("*", forward_to_client)
 
         try:
-            # 保持连接，等待客户端消息
             while True:
                 data = await ws.receive_text()
-                # 客户端可发送 {"action": "subscribe", "eventType": "..."} 等
                 logger.debug("WS message: %s", data)
         except WebSocketDisconnect:
             logger.info("WebSocket client disconnected")
