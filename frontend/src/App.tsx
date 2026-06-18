@@ -1,25 +1,30 @@
 /**
- * MVP Dashboard — 单页工厂监控面板
+ * Phase 3 Dashboard — 单页工厂监控面板
  *
  * 功能:
  * - 工位实时指标表格 (Ant Design Table)
+ * - 产线瓶颈可视化 (Bottleneck Card)
  * - 实时告警流 (Ant Design Timeline)
  * - WebSocket 实时推送 (useWebSocket hook)
  * - Zustand 状态管理
  */
 
 import { useEffect } from 'react';
-import { Table, Timeline, Tag, Card, Typography, Layout, Space } from 'antd';
+import { Table, Timeline, Tag, Card, Typography, Layout, Space, Progress, Row, Col } from 'antd';
 import {
   WarningOutlined,
   CheckCircleOutlined,
   CloseCircleOutlined,
   SyncOutlined,
+  AlertOutlined,
+  DashboardOutlined,
 } from '@ant-design/icons';
 import { useMetricsStore } from './stores/metrics-store';
 import type { MetricsEntry } from './stores/metrics-store';
 import { useAlertStore } from './stores/alert-store';
 import type { AlertEntry } from './stores/alert-store';
+import { useBottleneckStore } from './stores/bottleneck-store';
+import type { BottleneckInfo } from './stores/bottleneck-store';
 import { useWebSocket } from './hooks/useWebSocket';
 
 const { Header, Content } = Layout;
@@ -91,12 +96,70 @@ function severityColor(severity: string) {
 }
 
 // ============================================================
+//  Bottleneck Severity Card
+// ============================================================
+
+function bottleneckSeverityColor(severity: number): 'success' | 'normal' | 'exception' {
+  if (severity < 0.15) return 'success';
+  if (severity < 0.30) return 'normal';
+  return 'exception';
+}
+
+function BottleneckCard({ info }: { info: BottleneckInfo | null }) {
+  if (!info) {
+    return (
+      <Card title={<span><DashboardOutlined /> 产线瓶颈</span>} style={{ marginBottom: 16 }}>
+        <Text type="secondary">暂无瓶颈 — 所有工位产能均衡</Text>
+      </Card>
+    );
+  }
+
+  const severityPercent = Math.round(info.severity * 100);
+  const color = bottleneckSeverityColor(info.severity);
+
+  return (
+    <Card
+      title={<span><AlertOutlined /> 产线瓶颈</span>}
+      style={{ marginBottom: 16 }}
+      extra={<Tag color={severityPercent > 30 ? 'red' : severityPercent > 15 ? 'orange' : 'green'}>
+        {severityPercent > 30 ? '严重' : severityPercent > 15 ? '关注' : '轻微'}
+      </Tag>}
+    >
+      <Row gutter={24} align="middle">
+        <Col span={6}>
+          <Text strong>瓶颈工位</Text>
+          <br />
+          <Tag color="red" style={{ fontSize: 16, padding: '4px 12px', marginTop: 8 }}>
+            {info.stationName || info.stationId}
+          </Tag>
+        </Col>
+        <Col span={8}>
+          <Text strong>严重程度</Text>
+          <Progress
+            percent={severityPercent}
+            status={color}
+            format={() => `${severityPercent}%`}
+            style={{ marginTop: 4 }}
+          />
+        </Col>
+        <Col span={10}>
+          <Text strong>根因分析</Text>
+          <br />
+          <Text type="secondary" style={{ fontSize: 13 }}>{info.cause}</Text>
+        </Col>
+      </Row>
+    </Card>
+  );
+}
+
+// ============================================================
 //  Dashboard
 // ============================================================
 
 function Dashboard() {
   const { metrics, updateMetrics } = useMetricsStore();
   const { alerts, addAlert, dismissAlert } = useAlertStore();
+  const { current: bottleneck, updateBottleneck } = useBottleneckStore();
 
   // WebSocket 连接
   const wsUrl = `ws://${window.location.hostname}:8000/ws`;
@@ -109,11 +172,15 @@ function Dashboard() {
     const unsub2 = subscribe('AnomalyDetected', (payload) => {
       addAlert(payload as unknown as AlertEntry);
     });
+    const unsub3 = subscribe('BottleneckDetected', (payload) => {
+      updateBottleneck(payload as unknown as BottleneckInfo);
+    });
     return () => {
       unsub1();
       unsub2();
+      unsub3();
     };
-  }, [subscribe, updateMetrics, addAlert]);
+  }, [subscribe, updateMetrics, addAlert, updateBottleneck]);
 
   // 连接状态
   const wsStatus = wsUrl ? 'connected' : 'disconnected';
@@ -140,6 +207,9 @@ function Dashboard() {
       </Header>
 
       <Content style={{ padding: 24 }}>
+        {/* 产线瓶颈可视化 — Phase 3 新增 */}
+        <BottleneckCard info={bottleneck} />
+
         {/* 工位实时指标 */}
         <Card
           title="📊 工位实时指标"

@@ -221,9 +221,10 @@ class MonitorAgent(BaseAgent):
     # ============================================================
 
     async def act(self, decision: dict) -> dict:
-        """通过 EventBus 发布 AnomalyDetected 事件。
+        """通过 EventBus 发布 AnomalyDetected + BottleneckDetected 事件。
 
         每个告警发布一个独立的 AnomalyDetected 事件，
+        每个瓶颈发布一个独立的 BottleneckDetected 事件，
         Dashboard 通过 WebSocket 实时接收。
 
         Returns:
@@ -237,9 +238,9 @@ class MonitorAgent(BaseAgent):
             logger.warning("EventBus not set, skipping event publish")
             return {"published_events": 0, "event_ids": []}
 
-        from domain.events.domain_events import AnomalyDetected
+        from domain.events.domain_events import AnomalyDetected, BottleneckDetected
 
-        # 发布每个告警事件（使用前端兼容的 camelCase 字段名）
+        # —— 发布告警事件 ——
         for alert in alerts:
             event = AnomalyDetected(
                 source=self.agent_id,
@@ -255,26 +256,25 @@ class MonitorAgent(BaseAgent):
             await self._event_bus.publish(event)
             event_ids.append(event.event_id)
 
-        # 如果无告警但有瓶颈，发布 info 级别的瓶颈提醒
-        if not alerts and bottlenecks:
-            from domain.events.domain_events import AnomalyDetected
-            for bn in bottlenecks:
-                event = AnomalyDetected(
-                    source=self.agent_id,
-                    severity="info",
-                    payload={
-                        "station_id": bn["node_id"],
-                        "metric": "bottleneck",
-                        "value": bn["severity"],
-                        "summary": f"瓶颈: {bn['node_name']} — {bn['cause']}",
-                    },
-                )
-                await self._event_bus.publish(event)
-                event_ids.append(event.event_id)
+        # —— 发布瓶颈事件（始终发布，前端独立展示） ——
+        for bn in bottlenecks:
+            event = BottleneckDetected(
+                source=self.agent_id,
+                severity="info",
+                payload={
+                    "stationId": bn["node_id"],
+                    "stationName": bn["node_name"],
+                    "severity": bn["severity"],
+                    "cause": bn["cause"],
+                    "summary": f"瓶颈工位: {bn['node_name']} — {bn['cause']}",
+                },
+            )
+            await self._event_bus.publish(event)
+            event_ids.append(event.event_id)
 
         logger.info(
-            "[MonitorAgent] Published %d event(s): %s",
-            len(event_ids), event_ids,
+            "[MonitorAgent] Published %d event(s): alerts=%d, bottlenecks=%d",
+            len(event_ids), len(alerts), len(bottlenecks),
         )
 
         return {"published_events": len(event_ids), "event_ids": event_ids}

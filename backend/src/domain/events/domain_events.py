@@ -51,3 +51,11 @@ class AgentExecutionFailed(DomainEvent):
 
     event_type: str = "AgentExecutionFailed"
     severity: str = "critical"
+
+
+@dataclass(kw_only=True)
+class BottleneckDetected(DomainEvent):
+    """瓶颈检测事件。MonitorAgent 检测到产线瓶颈时发布。"""
+
+    event_type: str = "BottleneckDetected"
+    severity: str = "info"

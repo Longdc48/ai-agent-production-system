@@ -42,3 +42,6 @@ simulator:
 # —— AI 适配器 ——
 ai:
   adapter: "mock"                 # mock | tongyi | wenxin
+  # api_key: "sk-xxxxxxxx"        # 通义千问 API Key（优先使用环境变量 DASHSCOPE_API_KEY）
+  model: "qwen-turbo"             # qwen-turbo | qwen-plus | qwen-max
+  timeout: 30                     # API 超时（秒）

@@ -47,6 +47,33 @@ config_engine = ConfigEngine()
 # 占位符，app.state 替代
 _simulator = None
 _monitor_agent = None
+_current_ai_adapter = None
+
+
+# ============================================================
+#  AI Adapter 工厂
+# ============================================================
+
+def _create_ai_adapter(config_engine: ConfigEngine, thresholds: dict):
+    """根据 YAML 配置创建对应的 AI Adapter。"""
+    adapter_type = config_engine.get("ai", "adapter", default="mock")
+    api_key = config_engine.get("ai", "api_key", default=None)
+    model = config_engine.get("ai", "model", default="qwen-turbo")
+    timeout = config_engine.get("ai", "timeout", default=30)
+
+    if adapter_type == "tongyi":
+        from infrastructure.ai.tongyi_adapter import TongyiAdapter
+        logger.info("Using TongyiAdapter (model=%s)", model)
+        return TongyiAdapter(
+            api_key=api_key,
+            model=model,
+            thresholds=thresholds,
+            timeout=timeout,
+        )
+    else:
+        from infrastructure.ai.mock_adapter import MockAdapter
+        logger.info("Using MockAdapter (rule-based)")
+        return MockAdapter(thresholds=thresholds)
 
 
 # ============================================================
@@ -83,10 +110,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("ProductionSimulator: %d stations — %s",
                 _simulator.station_count, _simulator.station_ids)
 
-    # 3. 创建 MockAdapter
+    # 3. 创建 AI Adapter（根据配置选择 MockAdapter 或 TongyiAdapter）
+    global _current_ai_adapter
     thresholds = config_engine.get("monitor", "thresholds", default={})
-    from infrastructure.ai.mock_adapter import MockAdapter
-    mock_adapter = MockAdapter(thresholds=thresholds)
+    ai_adapter = _create_ai_adapter(config_engine, thresholds)
+    _current_ai_adapter = ai_adapter
 
     # 4. 创建 ThroughputDetector
     from strategies.bottleneck.throughput_detector import ThroughputDetector
@@ -98,14 +126,15 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     _monitor_agent = MonitorAgent(
         agent_id="monitor-001",
         data_source=_simulator,
-        ai_adapter=mock_adapter,
+        ai_adapter=ai_adapter,
         bottleneck_strategy=bottleneck_detector,
         event_bus=event_bus,
         thresholds=thresholds,
         cooldown_seconds=cooldown,
         timeout=30.0,
     )
-    logger.info("MonitorAgent: id=%s, cooldown=%ds", _monitor_agent.agent_id, cooldown)
+    logger.info("MonitorAgent: id=%s, adapter=%s, cooldown=%ds",
+                _monitor_agent.agent_id, type(ai_adapter).__name__, cooldown)
 
     # 6. 启动 APScheduler 定时任务
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -202,12 +231,70 @@ def create_app() -> FastAPI:
     async def health_check():
         """健康检查端点。"""
         sim_count = _simulator.station_count if _simulator else 0
+        adapter_name = type(_current_ai_adapter).__name__ if _current_ai_adapter else "none"
         return {
             "status": "ok",
-            "version": "0.2.0",
-            "phase": "Phase 2",
+            "version": "0.3.0",
+            "phase": "Phase 3",
             "stations": sim_count,
+            "adapter": adapter_name,
+            "profile": config_engine.get("simulator", "profile", default="unknown"),
             "events_published": len(event_bus.get_events()),
+        }
+
+    @app.post("/scenario/switch")
+    async def switch_scenario(request: dict):
+        """切换模拟场景（无需重启）。
+
+        Body: {"profile": "normal-operation" | "bottleneck-scenario"}
+        """
+        from infrastructure.datasource.production_simulator import SCENARIO_PROFILES
+
+        profile = request.get("profile", "")
+        if profile not in SCENARIO_PROFILES:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": f"Unknown profile '{profile}'",
+                    "available": list(SCENARIO_PROFILES.keys()),
+                },
+            )
+
+        # 更新配置缓存
+        config_engine._config["simulator"]["profile"] = profile
+
+        # 重建 Simulator（应用新场景）
+        global _simulator
+        from infrastructure.datasource.production_simulator import ProductionSimulator
+        _simulator = ProductionSimulator(
+            config_engine=config_engine,
+            event_bus=event_bus,
+        )
+        # 更新 MonitorAgent 的 data_source
+        _monitor_agent._data_source = _simulator
+
+        desc = SCENARIO_PROFILES[profile]["description"]
+        logger.info("Scenario switched to: %s — %s", profile, desc)
+        return {
+            "status": "switched",
+            "profile": profile,
+            "description": desc,
+        }
+
+    @app.get("/scenario/status")
+    async def scenario_status():
+        """获取当前场景和适配器状态。"""
+        from infrastructure.datasource.production_simulator import SCENARIO_PROFILES
+
+        profile = config_engine.get("simulator", "profile", default="normal-operation")
+        return {
+            "profile": profile,
+            "description": SCENARIO_PROFILES.get(profile, {}).get("description", ""),
+            "adapter": config_engine.get("ai", "adapter", default="mock"),
+            "model": config_engine.get("ai", "model", default="qwen-turbo"),
+            "available_profiles": list(SCENARIO_PROFILES.keys()),
+            "available_adapters": ["mock", "tongyi"],
         }
 
     # —— WebSocket 端点 ——

@@ -157,6 +157,30 @@ class TestMonitorAgent:
         assert len(event_bus.get_events("AnomalyDetected")) == 1
 
     @pytest.mark.asyncio
+    async def test_act_publishes_bottleneck_events(self, agent, event_bus):
+        """act 发布 BottleneckDetected 事件（Phase 3）。"""
+        decision = {
+            "severity": "normal",
+            "alerts": [],
+            "bottlenecks": [
+                {
+                    "node_id": "ST-02",
+                    "node_name": "ST-02",
+                    "severity": 0.42,
+                    "cause": "throughput low",
+                },
+            ],
+            "total_stations": 3,
+            "alert_count": 0,
+            "summary": "test",
+        }
+
+        result = await agent.act(decision)
+        assert result["published_events"] == 1  # only bottleneck event
+        assert len(event_bus.get_events("BottleneckDetected")) == 1
+        assert len(event_bus.get_events("AnomalyDetected")) == 0
+
+    @pytest.mark.asyncio
     async def test_act_no_event_bus_handled_gracefully(self, mock_data_source, mock_ai_adapter):
         """无 EventBus 时优雅降级。"""
         agent_no_bus = MonitorAgent(
