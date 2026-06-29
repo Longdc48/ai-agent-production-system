@@ -47,7 +47,30 @@ config_engine = ConfigEngine()
 # 占位符，app.state 替代
 _simulator = None
 _monitor_agent = None
+_optim_agent = None
+_schedule_agent = None
 _current_ai_adapter = None
+
+
+# ============================================================
+#  辅助函数
+# ============================================================
+
+def _build_nodes_from_snapshots(snapshots: list) -> list:
+    """从 MetricsSnapshot 列表构造 WorkStationNode 列表。"""
+    from domain.nodes.production_node import WorkStationNode
+
+    nodes = []
+    for s in snapshots:
+        node = WorkStationNode(
+            node_id=s.node_id,
+            name=s.node_id,
+            standard_cycle_time=s.cycle_time,
+            buffer_capacity=10,
+        )
+        node.update_metrics(s)
+        nodes.append(node)
+    return nodes
 
 
 # ============================================================
@@ -94,7 +117,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     启动: 加载配置 → 初始化 Simulator/Agent → 启动 APScheduler
     关闭: 停止调度器、清理资源
     """
-    global _simulator, _monitor_agent
+    global _simulator, _monitor_agent, _optim_agent, _schedule_agent
 
     # —— 启动阶段 ——
     logger.info("=" * 60)
@@ -123,9 +146,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     ai_adapter = _create_ai_adapter(config_engine, thresholds)
     _current_ai_adapter = ai_adapter
 
-    # 4. 创建 ThroughputDetector
+    # 4. 创建多瓶颈检测策略（Phase 6：3 种策略）
     from strategies.bottleneck.throughput_detector import ThroughputDetector
+    from strategies.bottleneck.queue_length_detector import QueueLengthDetector
+    from strategies.bottleneck.utilization_detector import UtilizationDetector
     bottleneck_detector = ThroughputDetector(min_severity_threshold=0.05)
+    queue_detector = QueueLengthDetector(ratio_threshold=0.7)
+    util_detector = UtilizationDetector(utilization_threshold=0.90)
+    logger.info("Bottleneck strategies: Throughput + QueueLength + Utilization")
 
     # 5. 创建 MonitorAgent
     cooldown = config_engine.get("monitor", "cooldown_seconds", default=900)
@@ -143,6 +171,29 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("MonitorAgent: id=%s, adapter=%s, cooldown=%ds",
                 _monitor_agent.agent_id, type(ai_adapter).__name__, cooldown)
 
+    # 6. 创建 OptimAgent（Phase 6：流程优化）
+    from agents.optim_agent import OptimAgent
+    _optim_agent = OptimAgent(
+        agent_id="optim-001",
+        ai_adapter=ai_adapter,
+        event_bus=event_bus,
+        timeout=30.0,
+    )
+    logger.info("OptimAgent: id=%s, adapter=%s", _optim_agent.agent_id, type(ai_adapter).__name__)
+
+    # 7. 创建 ScheduleAgent（Phase 7：任务调度）
+    from strategies.scheduling.fifo_strategy import FIFOSchedulingStrategy
+    from agents.schedule_agent import ScheduleAgent
+    _schedule_strategy = FIFOSchedulingStrategy()
+    _schedule_agent = ScheduleAgent(
+        agent_id="sched-001",
+        scheduling_strategy=_schedule_strategy,
+        ai_adapter=ai_adapter,
+        event_bus=event_bus,
+        timeout=30.0,
+    )
+    logger.info("ScheduleAgent: id=%s, strategy=%s", _schedule_agent.agent_id, _schedule_strategy.display_name)
+
     # 6. 启动 APScheduler 定时任务
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
     scheduler = AsyncIOScheduler()
@@ -154,7 +205,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     tick_interval = config_engine.get("simulator", "tick_interval", default=30)
 
     async def monitor_cycle():
-        """定时监控周期: Simulator.tick() → MonitorAgent.execute()"""
+        """定时监控周期: Simulator.tick() → MonitorAgent → OptimAgent（Phase 6）"""
         try:
             from agents.agent_context import AgentContext, TriggerType
 
@@ -175,6 +226,50 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 result.decision.get("alert_count", 0),
                 result.error,
             )
+
+            # Step 3: OptimAgent 流程优化（Phase 6）
+            # 当检测到瓶颈时，触发优化分析
+            bottlenecks = result.decision.get("bottlenecks", [])
+            if bottlenecks and _optim_agent:
+                top_bn = bottlenecks[0]
+                # 运行额外瓶颈检测策略
+                all_bottlenecks = list(bottlenecks)
+                try:
+                    nodes = _build_nodes_from_snapshots(snapshots)
+                    all_bottlenecks += queue_detector.detect(nodes)
+                    all_bottlenecks += util_detector.detect(nodes)
+                except Exception as exc:
+                    logger.debug("Extra bottleneck detection skipped: %s", exc)
+
+                # 合并去重后取最严重的瓶颈
+                unique_bns = {b.node_id: b for b in all_bottlenecks if hasattr(b, 'node_id')}
+                sorted_bns = sorted(unique_bns.values(), key=lambda b: b.severity, reverse=True)
+
+                if sorted_bns:
+                    opt_ctx = AgentContext(
+                        agent_id="optim-001",
+                        trigger=TriggerType.EVENT,
+                        timeout=30.0,
+                        metadata={
+                            "bottleneck": {
+                                "node_id": sorted_bns[0].node_id,
+                                "node_name": sorted_bns[0].node_name,
+                                "severity": sorted_bns[0].severity,
+                                "cause": sorted_bns[0].cause,
+                            },
+                            "stations": [
+                                {"id": s.node_id, "oee": s.oee,
+                                 "throughput": s.throughput}
+                                for s in snapshots
+                            ],
+                        },
+                    )
+                    opt_result = await _optim_agent.execute(opt_ctx)
+                    logger.debug(
+                        "OptimAgent: success=%s, schemes=%d",
+                        opt_result.success,
+                        opt_result.decision.get("totalSchemes", 0),
+                    )
         except Exception as exc:
             logger.exception("Monitor cycle failed: %s", exc)
 
@@ -185,11 +280,47 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         id="monitor_cycle",
         replace_existing=True,
     )
+
+    # Phase 7: 调度周期（每 60s 执行一次排程）
+    async def schedule_cycle():
+        """定时排程周期: ScheduleAgent.execute()"""
+        try:
+            from agents.agent_context import AgentContext, TriggerType
+
+            # 获取工位配置用于排程
+            station_configs = [
+                {"id": s.node_id, "name": s.node_id, "cycle_time": s.cycle_time}
+                for s in (await _simulator.get_all_metrics()).values()
+            ]
+
+            ctx = AgentContext(
+                agent_id="sched-001",
+                trigger=TriggerType.CRON,
+                timeout=30.0,
+                metadata={"stations": station_configs},
+            )
+            result = await _schedule_agent.execute(ctx)
+            logger.debug(
+                "ScheduleAgent: success=%s, tasks=%d",
+                result.success,
+                result.decision.get("total_tasks", 0),
+            )
+        except Exception as exc:
+            logger.exception("Schedule cycle failed: %s", exc)
+
+    scheduler.add_job(
+        schedule_cycle,
+        "interval",
+        seconds=60,
+        id="schedule_cycle",
+        replace_existing=True,
+    )
     scheduler.start()
-    logger.info("APScheduler started: interval=%ds", tick_interval)
+    logger.info("APScheduler started: monitor=%ds, schedule=60s", tick_interval)
 
     # 立即执行第一次
     asyncio.create_task(monitor_cycle())
+    asyncio.create_task(schedule_cycle())
 
     # 存储到 app.state
     app.state.simulator = _simulator
@@ -216,8 +347,8 @@ def create_app() -> FastAPI:
     """创建并配置 FastAPI 应用。"""
     app = FastAPI(
         title="AI Agent 工业生产优化系统",
-        description="Phase 2 — MonitorAgent + ProductionSimulator + Dashboard",
-        version="0.2.0",
+        description="Phase 7 — ScheduleAgent + FIFO 排程 + 甘特图",
+        version="0.7.0",
         lifespan=lifespan,
     )
 
@@ -296,14 +427,52 @@ def create_app() -> FastAPI:
 
         profile = config_engine.get("simulator", "profile", default="normal-operation")
         adapter_name = type(_current_ai_adapter).__name__ if _current_ai_adapter else "none"
+        adapter_model = getattr(_current_ai_adapter, "model", "") if _current_ai_adapter else ""
         return {
             "profile": profile,
             "description": SCENARIO_PROFILES.get(profile, {}).get("description", ""),
             "adapter": config_engine.get("ai", "adapter", default="mock"),
             "adapter_class": adapter_name,
-            "model": config_engine.get("ai", "adapters", "tongyi", "model", default="qwen-turbo"),
+            "model": adapter_model,
             "available_profiles": list(SCENARIO_PROFILES.keys()),
             "available_adapters": ["mock", "tongyi", "deepseek"],
+        }
+
+    @app.post("/ai/switch")
+    async def switch_ai_model(request: dict):
+        """实时切换 AI 模型（无需重启）。
+
+        Body: {"adapter": "mock" | "tongyi" | "deepseek"}
+        """
+        global _current_ai_adapter
+
+        target = request.get("adapter", "mock")
+        if target not in ("mock", "tongyi", "deepseek"):
+            from fastapi.responses import JSONResponse
+            return JSONResponse(
+                status_code=400,
+                content={"error": f"Unknown adapter '{target}'", "available": ["mock", "tongyi", "deepseek"]},
+            )
+
+        # 更新配置缓存
+        config_engine._config["ai"]["adapter"] = target
+
+        # 创建新适配器
+        thresholds = config_engine.get("monitor", "thresholds", default={})
+        new_adapter = _create_ai_adapter(config_engine, thresholds)
+        _current_ai_adapter = new_adapter
+
+        # 更新 MonitorAgent
+        if _monitor_agent:
+            _monitor_agent._ai_adapter = new_adapter
+
+        adapter_name = type(new_adapter).__name__
+        logger.info("AI model switched to: %s (model=%s)", adapter_name, new_adapter.model)
+        return {
+            "status": "switched",
+            "adapter": target,
+            "adapter_class": adapter_name,
+            "model": new_adapter.model,
         }
 
     @app.post("/ai/compare")

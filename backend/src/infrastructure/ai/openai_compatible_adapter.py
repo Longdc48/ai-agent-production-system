@@ -247,10 +247,74 @@ class OpenAICompatibleAdapter(AIAdapter):
     # ============================================================
 
     async def recommend_optimization(self, bottleneck, context: dict) -> dict:
-        return {
-            "recommendations": [],
-            "summary": f"{self.name}: 优化建议在 Post-MVP 实现",
-        }
+        """生成优化建议（Phase 5）。
+
+        API Key 可用时调用 LLM 生成真实建议，否则降级为规则匹配。
+        """
+        # 无 API Key 时降级为规则引擎
+        if not self._api_key:
+            from infrastructure.ai.mock_adapter import MockAdapter
+            fallback = MockAdapter(thresholds=self._thresholds)
+            return await fallback.recommend_optimization(bottleneck, context)
+
+        try:
+            if isinstance(bottleneck, dict):
+                cause = bottleneck.get("cause", "")
+                node_name = bottleneck.get("node_name", "")
+                severity = bottleneck.get("severity", 0)
+            else:
+                cause = getattr(bottleneck, "cause", "") if hasattr(bottleneck, "cause") else ""
+                node_name = getattr(bottleneck, "node_name", "") if hasattr(bottleneck, "node_name") else ""
+                severity = getattr(bottleneck, "severity", 0) if hasattr(bottleneck, "severity") else 0
+
+            prompt = (
+                f"你是工业工程优化专家。以下工位被识别为产线瓶颈：\n\n"
+                f"工位: {node_name}\n"
+                f"根因: {cause}\n"
+                f"严重度: {severity:.0%}\n\n"
+                f"请给出 3 条具体、可操作的优化建议。每条建议不超过 30 字。\n"
+                f"返回 JSON 格式: {{\"recommendations\": [\"建议1\", \"建议2\", \"建议3\"]}}"
+            )
+
+            client = await self._get_client()
+            response = await client.post(
+                "/chat/completions",
+                json={
+                    "model": self.model,
+                    "messages": [
+                        {"role": "system", "content": "你是工业工程优化专家。只返回 JSON，不要其他文字。"},
+                        {"role": "user", "content": prompt},
+                    ],
+                    "temperature": 0.3,
+                    "max_tokens": 512,
+                },
+            )
+            response.raise_for_status()
+            data = response.json()
+            content = data["choices"][0]["message"]["content"]
+
+            # 解析 JSON
+            import json, re
+            try:
+                parsed = json.loads(content)
+            except json.JSONDecodeError:
+                match = re.search(r'```(?:json)?\s*\n?(.*?)\n?```', content, re.DOTALL)
+                if match:
+                    parsed = json.loads(match.group(1))
+                else:
+                    raise
+
+            recs = parsed.get("recommendations", [])[:3]
+            return {
+                "recommendations": recs,
+                "source": f"AI 生成（{self.model}）",
+            }
+
+        except Exception as exc:
+            logger.warning("%s: Optimization LLM call failed (%s), falling back", self.name, exc)
+            from infrastructure.ai.mock_adapter import MockAdapter
+            fallback = MockAdapter(thresholds=self._thresholds)
+            return await fallback.recommend_optimization(bottleneck, context)
 
     async def optimize_schedule(self, orders: list, lines: list, constraints: dict) -> dict:
         return {

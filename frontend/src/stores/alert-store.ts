@@ -15,6 +15,10 @@ export interface AlertEntry {
   summary: string;
   stationId?: string;
   timestamp: string;
+  // Phase 5: AI 来源标记
+  aiProvider?: string;
+  aiAnalyzed?: boolean;
+  aiModel?: string;
 }
 
 interface AlertState {

@@ -13,6 +13,45 @@ from infrastructure.ai.base_adapter import AIAdapter
 logger = logging.getLogger(__name__)
 
 
+# ============================================================
+#  优化建议规则库（Phase 5）
+# ============================================================
+
+SUGGESTIONS_LIBRARY = {
+    "OEE": [
+        "检查设备运行参数，确认是否存在非计划停机或微停",
+        "分析设备综合效率损失来源（可用性/性能/质量），优先解决占比最大的损失",
+        "建议安排预防性维护，减少非计划停机时间",
+    ],
+    "利用率": [
+        "检查上下游物料供应是否及时，减少待料等待时间",
+        "优化换线流程，缩短切换时间（SMED 快速换模）",
+        "评估是否需要增加前道工序的在制品缓冲区",
+    ],
+    "不良率": [
+        "检查关键工艺参数（温度/压力/速度）是否偏离标准范围",
+        "加强来料检验，排除原材料质量问题",
+        "建议在该工位后增加 AOI/SPI 质量检测频次",
+    ],
+    "设备状态": [
+        "立即安排维修人员排查设备故障",
+        "检查备件库存，确认关键易损件有足够备货",
+        "评估是否需要启动备用设备或调整排产计划",
+    ],
+    "吞吐量": [
+        "分析该工位是否为产线瓶颈，计算 TOC 约束理论下的最优投料节奏",
+        "检查设备运行速度是否达到额定值，是否存在降速运行",
+        "评估是否可以通过并行作业或外协加工分担产能压力",
+    ],
+}
+
+SUGGESTIONS_FALLBACK = [
+    "建议人工排查该工位运行状态，确认设备参数是否偏离标准值",
+    "检查上下游工序的物料流转是否顺畅",
+    "查看该工位最近一次维护记录，评估是否需要预防性维护",
+]
+
+
 class MockAdapter(AIAdapter):
     """Mock AI 适配器 —— 基于规则的异常检测。
 
@@ -208,9 +247,29 @@ class MockAdapter(AIAdapter):
     # ============================================================
 
     async def recommend_optimization(self, bottleneck, context: dict) -> dict:
+        """基于瓶颈根因生成预设优化建议（规则匹配）。
+
+        Phase 5: 不再返回空结果，根据 cause 关键词匹配建议库。
+        """
+        suggestions = SUGGESTIONS_LIBRARY
+
+        recs: list[str] = []
+        # 兼容 Bottleneck 对象或 dict
+        if isinstance(bottleneck, dict):
+            cause = bottleneck.get("cause", "")
+        else:
+            cause = getattr(bottleneck, "cause", "") if hasattr(bottleneck, "cause") else ""
+
+        for keyword, advice_list in suggestions.items():
+            if keyword in cause:
+                recs.extend(advice_list)
+
+        if not recs:
+            recs = list(SUGGESTIONS_FALLBACK)
+
         return {
-            "recommendations": [],
-            "summary": "MockAdapter: 优化建议功能在 Post-MVP 阶段实现",
+            "recommendations": recs[:3],  # 最多 3 条
+            "source": "规则匹配（MockAdapter）",
         }
 
     async def optimize_schedule(self, orders: list, lines: list, constraints: dict) -> dict:

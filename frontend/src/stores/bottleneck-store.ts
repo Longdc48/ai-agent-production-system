@@ -14,6 +14,11 @@ export interface BottleneckInfo {
   cause: string;
   summary: string;
   timestamp: string;
+  // Phase 5: AI 来源 + 优化建议
+  aiProvider?: string;
+  aiAnalyzed?: boolean;
+  aiModel?: string;
+  optimizations?: string[];
 }
 
 interface BottleneckState {

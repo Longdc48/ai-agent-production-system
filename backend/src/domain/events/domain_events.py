@@ -59,3 +59,19 @@ class BottleneckDetected(DomainEvent):
 
     event_type: str = "BottleneckDetected"
     severity: str = "info"
+
+
+@dataclass(kw_only=True)
+class OptimizationProposed(DomainEvent):
+    """优化方案提议事件。OptimAgent 生成优化方案后发布。"""
+
+    event_type: str = "OptimizationProposed"
+    severity: str = "info"
+
+
+@dataclass(kw_only=True)
+class ScheduleChanged(DomainEvent):
+    """排程变更事件。ScheduleAgent 完成排程后发布。"""
+
+    event_type: str = "ScheduleChanged"
+    severity: str = "info"

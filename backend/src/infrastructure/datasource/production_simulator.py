@@ -34,9 +34,20 @@ SCENARIO_PROFILES = {
         "description": "ST-02 (高速贴片) 性能下降，成为产线瓶颈",
         "station_overrides": {
             "ST-02": {
-                "oee_range": (0.55, 0.72),         # 正常情况下 0.85~0.98
-                "throughput_factor": 0.6,           # 吞吐量降至正常的 60%
-                "defect_rate_range": (0.03, 0.08),  # 不良率升高
+                "oee_range": (0.55, 0.72),
+                "throughput_factor": 0.6,
+                "defect_rate_range": (0.03, 0.08),
+            },
+        },
+    },
+    "equipment-failure": {
+        "description": "ST-03 (回流焊) 突发设备故障停机，30s 后逐步恢复",
+        "station_overrides": {
+            "ST-03": {
+                "machine_status_override": "maintenance",
+                "failure_probability": 0.30,
+                "recovery_oee_range": (0.40, 0.65),
+                "recovery_utilization": 0.50,
             },
         },
     },
@@ -135,12 +146,37 @@ class ProductionSimulator(DataSource):
         station_id = st_cfg["id"]
         overrides = self._profile.get("station_overrides", {}).get(station_id, {})
 
-        # OEE 正常范围 0.85~0.98，场景可覆盖
-        oee_range = overrides.get("oee_range", (0.85, 0.98))
+        # —— 设备状态（必须在 OEE/utilization 之前确定） ——
+        status_override = overrides.get("machine_status_override", None)
+        failure_prob = overrides.get("failure_probability", 0)
+
+        if status_override:
+            machine_status = (
+                status_override
+                if self._rng.random() < failure_prob
+                else "running"
+            )
+        else:
+            status_roll = self._rng.random()
+            if status_roll < 0.95:
+                machine_status = "running"
+            elif status_roll < 0.98:
+                machine_status = "idle"
+            else:
+                machine_status = "maintenance"
+
+        # OEE — 正常范围 0.85~0.98，场景可覆盖；故障时降级
+        if machine_status == "maintenance" and "recovery_oee_range" in overrides:
+            oee_range = overrides["recovery_oee_range"]
+        else:
+            oee_range = overrides.get("oee_range", (0.85, 0.98))
         oee = round(self._rng.uniform(*oee_range), 4)
 
-        # 利用率 正常范围 0.80~0.98
-        utilization = round(self._rng.uniform(0.80, 0.98), 4)
+        # 利用率 — 正常范围 0.80~0.98
+        if machine_status == "maintenance" and "recovery_utilization" in overrides:
+            utilization = overrides["recovery_utilization"]
+        else:
+            utilization = round(self._rng.uniform(0.80, 0.98), 4)
 
         # 吞吐量 = 3600 / cycle_time * utilization * (1 - defect_rate)
         cycle_time = st_cfg["standard_cycle_time"]
@@ -155,15 +191,6 @@ class ProductionSimulator(DataSource):
         # 在制品 WIP: buffer_capacity * 随机占用率
         buffer_capacity = st_cfg["buffer_capacity"]
         wip = self._rng.randint(0, buffer_capacity)
-
-        # 设备状态概率: 95% running, 3% idle, 2% maintenance
-        status_roll = self._rng.random()
-        if status_roll < 0.95:
-            machine_status = "running"
-        elif status_roll < 0.98:
-            machine_status = "idle"
-        else:
-            machine_status = "maintenance"
 
         return MetricsSnapshot(
             node_id=station_id,

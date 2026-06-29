@@ -108,16 +108,32 @@ class MonitorAgent(BaseAgent):
         # —— 维度 2: 瓶颈检测策略 ——
         bottlenecks: list = []
         if self._bottleneck_strategy is not None and stations:
-            # 将 MetricsSnapshot 关联到 ProductionNode（简化：直接用 WorkStationNode）
             try:
                 nodes = self._snapshots_to_nodes(stations)
                 bottlenecks = self._bottleneck_strategy.detect(nodes)
             except Exception as exc:
                 logger.warning("Bottleneck detection failed: %s", exc)
 
+        # —— 维度 3: AI 优化建议（Phase 5） ——
+        optimizations: list[dict] = []
+        for bn in bottlenecks[:1]:  # 只为最严重的瓶颈生成建议
+            try:
+                opt = await self._ai_adapter.recommend_optimization(bn, {
+                    "station_count": len(stations),
+                    "all_metrics": [
+                        {"id": s.node_id, "oee": s.oee, "throughput": s.throughput}
+                        for s in stations
+                    ],
+                })
+                if opt.get("recommendations"):
+                    optimizations = opt["recommendations"]
+            except Exception as exc:
+                logger.warning("Optimization recommendation failed: %s", exc)
+
         return {
             "anomaly_report": anomaly_report,
             "bottlenecks": bottlenecks,
+            "optimizations": optimizations,
             "total_stations": len(stations),
         }
 
@@ -207,6 +223,11 @@ class MonitorAgent(BaseAgent):
             ],
             "total_stations": total_stations,
             "alert_count": len(alerts),
+            # Phase 5: AI 来源信息透传至前端
+            "ai_provider": anomaly_report.get("ai_provider", "MockAdapter"),
+            "ai_analyzed": anomaly_report.get("ai_analyzed", False),
+            "ai_model": anomaly_report.get("ai_model", "rule-engine"),
+            "optimizations": analysis.get("optimizations", []),
         }
 
         logger.info(
@@ -227,11 +248,18 @@ class MonitorAgent(BaseAgent):
         每个瓶颈发布一个独立的 BottleneckDetected 事件，
         Dashboard 通过 WebSocket 实时接收。
 
+        Phase 5: 所有事件携带 ai_provider/ai_analyzed/ai_model 字段，
+        瓶颈事件额外附带优化建议。
+
         Returns:
             {"published_events": int, "event_ids": [str, ...]}
         """
         alerts = decision.get("alerts", [])
         bottlenecks = decision.get("bottlenecks", [])
+        optimizations = decision.get("optimizations", [])
+        ai_provider = decision.get("ai_provider", "MockAdapter")
+        ai_analyzed = decision.get("ai_analyzed", False)
+        ai_model = decision.get("ai_model", "rule-engine")
         event_ids: list[str] = []
 
         if self._event_bus is None:
@@ -240,7 +268,7 @@ class MonitorAgent(BaseAgent):
 
         from domain.events.domain_events import AnomalyDetected, BottleneckDetected
 
-        # —— 发布告警事件 ——
+        # —— 发布告警事件（携带 AI 来源标记） ——
         for alert in alerts:
             event = AnomalyDetected(
                 source=self.agent_id,
@@ -251,12 +279,15 @@ class MonitorAgent(BaseAgent):
                     "value": alert["value"],
                     "threshold": alert["threshold"],
                     "summary": alert["message"],
+                    "aiProvider": ai_provider,
+                    "aiAnalyzed": ai_analyzed,
+                    "aiModel": ai_model,
                 },
             )
             await self._event_bus.publish(event)
             event_ids.append(event.event_id)
 
-        # —— 发布瓶颈事件（始终发布，前端独立展示） ——
+        # —— 发布瓶颈事件（附带优化建议） ——
         for bn in bottlenecks:
             event = BottleneckDetected(
                 source=self.agent_id,
@@ -264,17 +295,21 @@ class MonitorAgent(BaseAgent):
                 payload={
                     "stationId": bn["node_id"],
                     "stationName": bn["node_name"],
-                    "severity": bn["severity"],
+                    "severityBn": bn["severity"],
                     "cause": bn["cause"],
                     "summary": f"瓶颈工位: {bn['node_name']} — {bn['cause']}",
+                    "aiProvider": ai_provider,
+                    "aiAnalyzed": ai_analyzed,
+                    "aiModel": ai_model,
+                    "optimizations": optimizations,
                 },
             )
             await self._event_bus.publish(event)
             event_ids.append(event.event_id)
 
         logger.info(
-            "[MonitorAgent] Published %d event(s): alerts=%d, bottlenecks=%d",
-            len(event_ids), len(alerts), len(bottlenecks),
+            "[MonitorAgent] Published %d event(s): alerts=%d, bottlenecks=%d, ai=%s",
+            len(event_ids), len(alerts), len(bottlenecks), ai_provider,
         )
 
         return {"published_events": len(event_ids), "event_ids": event_ids}
