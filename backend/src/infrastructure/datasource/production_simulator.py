@@ -31,12 +31,19 @@ SCENARIO_PROFILES = {
         "station_overrides": {},
     },
     "bottleneck-scenario": {
-        "description": "ST-02 (高速贴片) 性能下降，成为产线瓶颈",
+        "description": "ST-02 (高速贴片) 性能持续下降，趋势恶化 → 模拟恢复 → 再次恶化",
+        "drift": {
+            "target_station": "ST-02",
+            "oee_drop_per_tick": 0.015,
+            "defect_rise_per_tick": 0.002,
+            "cycle_length": 15,     # 15 tick 后触发模拟维护恢复
+            "recovery_ticks": 5,    # 恢复持续 5 tick
+        },
         "station_overrides": {
             "ST-02": {
-                "oee_range": (0.55, 0.72),
-                "throughput_factor": 0.6,
-                "defect_rate_range": (0.03, 0.08),
+                "oee_range": (0.82, 0.92),
+                "throughput_factor": 0.85,
+                "defect_rate_range": (0.01, 0.03),
             },
         },
     },
@@ -90,6 +97,17 @@ class ProductionSimulator(DataSource):
         # 阈值配置
         self._thresholds = config_engine.get("monitor", "thresholds", default={})
 
+        # 漂移追踪（趋势模拟）
+        self._drift_config = self._profile.get("drift", {})
+        self._tick_count = 0
+        self._drift_factor = 0.0  # 0=无漂移, 1=最大恶化
+        self._in_recovery = False
+
+        # 趋势数据存储（最近 20 个周期）
+        self._trend_history: dict[str, list[dict]] = {
+            s["id"]: [] for s in self._station_configs
+        }
+
     def _load_station_configs(self) -> None:
         """从配置加载工位定义。"""
         stations = self._config.get("factory", "stations", default=[])
@@ -109,11 +127,15 @@ class ProductionSimulator(DataSource):
     async def tick(self) -> list[MetricsSnapshot]:
         """生成一轮工位指标数据。
 
-        1. 为每个工位生成 MetricsSnapshot
-        2. 写入 metrics_store
-        3. 发布 MetricsCollected 事件
+        1. 更新漂移状态（瓶颈场景）
+        2. 为每个工位生成 MetricsSnapshot
+        3. 写入 metrics_store + trend_history
+        4. 发布 MetricsCollected 事件
         返回生成的快照列表。
         """
+        # —— 更新漂移 ——
+        self._update_drift()
+
         snapshots: list[MetricsSnapshot] = []
 
         for st_cfg in self._station_configs:
@@ -123,6 +145,16 @@ class ProductionSimulator(DataSource):
             # 写入全局指标存储
             metrics_store.save(snapshot.node_id, snapshot)
             metrics_store.append_history(snapshot.node_id, snapshot)
+
+            # 记录趋势数据（最近 20 周期）
+            trend_entry = {
+                "oee": snapshot.oee, "throughput": snapshot.throughput,
+                "defect_rate": snapshot.defect_rate, "wip": snapshot.wip,
+                "utilization": snapshot.utilization, "status": snapshot.machine_status,
+            }
+            self._trend_history[snapshot.node_id].append(trend_entry)
+            if len(self._trend_history[snapshot.node_id]) > 20:
+                self._trend_history[snapshot.node_id] = self._trend_history[snapshot.node_id][-20:]
 
             # —— 为每个工位发布独立的 MetricsCollected 事件（包含完整指标） ——
             await self._event_bus.publish(MetricsCollected(
@@ -172,6 +204,13 @@ class ProductionSimulator(DataSource):
             oee_range = overrides.get("oee_range", (0.85, 0.98))
         oee = round(self._rng.uniform(*oee_range), 4)
 
+        # —— 漂移修正（瓶颈场景：目标工位性能逐渐恶化） ——
+        # 注意：defect_rate 和 throughput 需在漂移块之前先计算
+        drift_target = self._drift_config.get("target_station", "")
+        if station_id == drift_target and self._drift_factor > 0:
+            oee_drop = self._drift_config.get("oee_drop_per_tick", 0.01)
+            oee = max(0.35, oee - self._drift_factor * oee_drop * 15)
+
         # 利用率 — 正常范围 0.80~0.98
         if machine_status == "maintenance" and "recovery_utilization" in overrides:
             utilization = overrides["recovery_utilization"]
@@ -188,6 +227,12 @@ class ProductionSimulator(DataSource):
         dr_range = overrides.get("defect_rate_range", (0.005, 0.025))
         defect_rate = round(self._rng.uniform(*dr_range), 4)
 
+        # —— 漂移修正：对目标工位的 defect_rate 和 throughput 施加偏移 ——
+        if station_id == drift_target and self._drift_factor > 0:
+            defect_extra = self._drift_config.get("defect_rise_per_tick", 0.002)
+            defect_rate = min(0.12, defect_rate + self._drift_factor * defect_extra * 15)
+            throughput = throughput * max(0.4, 1.0 - self._drift_factor * 0.5)
+
         # 在制品 WIP: buffer_capacity * 随机占用率
         buffer_capacity = st_cfg["buffer_capacity"]
         wip = self._rng.randint(0, buffer_capacity)
@@ -203,6 +248,45 @@ class ProductionSimulator(DataSource):
             cycle_time=cycle_time,
             machine_status=machine_status,
         )
+
+    # ============================================================
+    #  漂移模拟（趋势生成）
+    # ============================================================
+
+    def _update_drift(self) -> None:
+        """更新漂移因子，模拟自然的生产恶化-恢复周期。
+
+        周期: degrade(15 ticks) → recovery(5 ticks) → degrade(15 ticks) → ...
+        漂移因子: 0.0=无恶化, 1.0=最大恶化
+        """
+        if not self._drift_config:
+            return
+
+        self._tick_count += 1
+        cycle_len = self._drift_config.get("cycle_length", 15)
+        recovery_len = self._drift_config.get("recovery_ticks", 5)
+
+        if self._in_recovery:
+            # 恢复阶段：漂移因子递减
+            self._drift_factor = max(0.0, self._drift_factor - 1.0 / recovery_len)
+            if self._drift_factor <= 0.0:
+                self._in_recovery = False
+                self._tick_count = 0
+        else:
+            # 恶化阶段：漂移因子递增
+            self._drift_factor = min(1.0, self._tick_count / cycle_len)
+            if self._drift_factor >= 1.0:
+                self._in_recovery = True
+                self._tick_count = 0
+
+    def _apply_drift(self, base_value: float, drift_sensitivity: float = 1.0) -> float:
+        """对基础值施加漂移偏移。"""
+        return max(0.0, base_value - self._drift_factor * drift_sensitivity * 0.3)
+
+    def get_trend_data(self, station_id: str, cycles: int = 5) -> list[dict]:
+        """获取指定工位最近 N 个周期的趋势数据。"""
+        history = self._trend_history.get(station_id, [])
+        return history[-cycles:]
 
     # ============================================================
     #  DataSource 接口实现

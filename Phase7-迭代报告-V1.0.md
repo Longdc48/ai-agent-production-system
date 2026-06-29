@@ -1,18 +1,20 @@
-# Phase 7 迭代报告 — V1.0 任务调度 Agent + 甘特图
+# Phase 7 迭代报告 — V1.0 任务调度 Agent + 甘特图 + 趋势增强
 
 **项目名称**：AI Agent 工业生产流程智能优化与调度系统
 
 **开发模式**：Vibe Coding AI 辅助沉浸式迭代开发
 
-**开发核心**：ScheduleAgent（任务调度 Agent）、FIFO 排程策略、甘特图可视化
+**开发核心**：ScheduleAgent（任务调度 Agent）、FIFO 排程策略、甘特图可视化、
+趋势驱动的 AI Prompt 升级、AI 模型对比面板
 
-**选题对齐**：补齐"任务调度 AI Agent 模块"——选题最后一个核心功能缺口
+**选题对齐**：补齐"任务调度 AI Agent 模块"——选题最后一个核心功能缺口；
+升级 AI Prompt 使趋势数据成为 LLM 分析的核心输入
 
 ---
 
 ## 一、迭代日志
 
-### 8.1 迭代 V7.0 任务调度阶段
+### 7.1 迭代 V7.0 任务调度与趋势增强阶段
 
 **迭代周期**：2026-06-17（1 天）
 
@@ -124,18 +126,69 @@ Quality: score=0.97, balance=0.92, makespan=8.3min
 ScheduleChanged event: YES
 ```
 
-#### 7. 代码变更统计
+#### 8. 趋势数据 Prompt 升级
+
+**问题**：LLM 适配器拿到的 Prompt 只有当前瞬时值，与规则引擎看到的完全相同，无法体现 AI 的分析优势。
+
+**方案**：
+
+| 组件 | 改进 |
+|------|------|
+| `ProductionSimulator` | 瓶颈场景加**漂移机制**：ST-02 OEE 每周期下降 1.5%，15 周期恶化到底 → 5 周期恢复 → 循环；存储最近 20 周期趋势历史 |
+| `MonitorAgent.analyze()` | 调用 `get_trend_data()` 获取 5 周期趋势，传入 `AIAdapter.detect_anomaly()` |
+| `OpenAICompatibleAdapter._build_prompt()` | Prompt 增加趋势链（`OEE: 88%→82%→71%→63%→57%`）+ 方向判定（持续下降/持续回升/突然异常） |
+| `AIAdapter` 接口 | `detect_anomaly()` 签名增加 `trend_data: dict[str, list]` 可选参数 |
+
+**Prompt 升级示例**：
+
+```
+## ST-02
+- OEE: 57%
+- 最近 5 周期趋势:
+  OEE: 88% → 82% → 71% → 63% → 57%
+  不良率: 1.2% → 1.8% → 3.1% → 4.5% → 5.7%
+  WIP: 2 → 3 → 5 → 7 → 9
+  ⚠ 趋势: OEE 持续下降，疑似渐进性恶化
+
+重要提示: 不仅要看当前值是否超标，还要结合趋势方向判断根因。
+- 持续下降趋势 → 渐进性恶化，建议预防性维护
+- 突然单点异常 → 突发故障，建议立即排查
+```
+
+#### 9. AI 模型对比面板
+
+**前端**：Dashboard 顶部新增 `AIComparePanel` 组件：
+- "执行对比"按钮 → `POST /ai/compare`
+- 三栏并排卡片：规则引擎 vs 通义千问 vs DeepSeek
+- 每栏显示：分析状态（AI/降级）、异常数、耗时、摘要
+- AI 分析用绿色底，规则降级用灰色底
+
+#### 10. OEE 趋势箭头
+
+**指标表格**：OEE 列增加实时趋势指示器：
+- ↑ 绿色（上升 > 2%）— 恢复中
+- ↓ 红色（下降 > 2%）— 恶化中  
+- — 灰色（持平）
+
+由 Dashboard 内部 `trendMap` 状态追踪，每收到 MetricsCollected 事件即更新。
+
+#### 11. 代码变更统计
 
 | 文件 | 变更 | 行数 |
 |------|------|:--:|
-| `agents/schedule_agent.py` | 新增 | +200 |
-| `strategies/scheduling/base.py` | 新增 | +40 |
-| `strategies/scheduling/fifo_strategy.py` | 新增 | +120 |
+| `agents/schedule_agent.py` | 新增 | 214 |
+| `strategies/scheduling/base.py` | 新增 | 36 |
+| `strategies/scheduling/fifo_strategy.py` | 新增 | 108 |
 | `domain/events/domain_events.py` | 修改 | +6 |
-| `app.py` | 修改 | +50 |
-| `frontend/src/stores/schedule-store.ts` | 新增 | +42 |
-| `frontend/src/App.tsx` | 修改 | +90 |
-| **合计** | **7 文件** | **~550 行** |
+| `agents/monitor_agent.py` | 修改 | +10 |
+| `infrastructure/ai/base_adapter.py` | 修改 | +2 |
+| `infrastructure/ai/mock_adapter.py` | 修改 | +2 |
+| `infrastructure/ai/openai_compatible_adapter.py` | 修改 | +30 |
+| `infrastructure/datasource/production_simulator.py` | 修改 | +60 |
+| `app.py` | 修改 | +80 |
+| `frontend/src/stores/schedule-store.ts` | 新增 | 39 |
+| `frontend/src/App.tsx` | 修改 | +200 |
+| **合计** | **12 文件** | **~790 行** |
 
 ---
 
@@ -163,19 +216,20 @@ ScheduleChanged event: YES
 | 维度 | 数值 |
 |------|------|
 | **版本** | 0.7.0 |
-| **Git 提交** | 7 次（Phase 1→7） |
+| **Git 提交** | 5 次（Phase 1→7） |
 | **测试** | 87 全部通过 |
-| **Python 源文件** | 29 个 |
-| **前端文件** | 9 个 |
-| **API 端点** | 10 个 |
-| **领域事件** | 7 种（5 种活跃 + 2 预留） |
-| **设计模式** | 6 种 |
-| **AI 适配器** | 3 个 |
-| **AI Agent** | 3 个（Monitor + Optim + Schedule） |
-| **瓶颈策略** | 3 种 |
+| **Python 源文件** | 32 个（不含 __init__.py）+ 9 个 __init__.py |
+| **测试文件** | 9 个（~1,496 行） |
+| **前端文件** | 8 个（4 Store + 1 Hook + App + main + index） |
+| **API 端点** | 10 个（/health, /ws, /scenario/switch, /scenario/status, /ai/switch, /ai/compare + 4 自动生成） |
+| **领域事件** | 7 种（5 种活跃：MetricsCollected / AnomalyDetected / BottleneckDetected / OptimizationProposed / ScheduleChanged） |
+| **设计模式** | 6 种（Template Method ×2 / Strategy ×2 / Composite / Observer / Chain of Responsibility / Adapter ×4） |
+| **AI 适配器** | 3 个（Mock / Tongyi / DeepSeek） |
+| **AI Agent** | 3 个（MonitorAgent / OptimAgent / ScheduleAgent） |
+| **瓶颈策略** | 3 种（Throughput / QueueLength / Utilization） |
 | **排程策略** | 1 种（FIFO） |
-| **模拟场景** | 3 种 |
-| **迭代报告** | 7 份 |
+| **模拟场景** | 3 种（normal-operation / bottleneck-scenario / equipment-failure） |
+| **迭代报告** | 7 份（Phase 1→7） |
 
 ---
 

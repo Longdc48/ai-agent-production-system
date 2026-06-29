@@ -14,7 +14,7 @@
 import { useEffect, useState, useCallback } from 'react';
 import {
   Table, Timeline, Tag, Card, Typography, Layout, Space,
-  Progress, Row, Col, Select, List, message, Badge, Tabs,
+  Progress, Row, Col, Select, List, message, Badge, Tabs, Button,
 } from 'antd';
 import {
   WarningOutlined,
@@ -29,6 +29,9 @@ import {
   SettingOutlined,
   TrophyOutlined,
   ScheduleOutlined,
+  ArrowUpOutlined,
+  ArrowDownOutlined,
+  MinusOutlined,
 } from '@ant-design/icons';
 import { useMetricsStore } from './stores/metrics-store';
 import type { MetricsEntry } from './stores/metrics-store';
@@ -59,40 +62,46 @@ const AI_MODELS = [
 //  Columns
 // ============================================================
 
-const columns = [
-  { title: '工位 ID', dataIndex: 'nodeId', key: 'nodeId', width: 100 },
-  {
-    title: 'OEE',
-    dataIndex: 'oee',
-    key: 'oee',
-    render: (v: number) => {
-      const color = v >= 0.85 ? '#52c41a' : v >= 0.70 ? '#faad14' : '#f5222d';
-      return <Tag color={color}>{(v * 100).toFixed(1)}%</Tag>;
+function makeColumns(trendMap: Record<string, 'up' | 'down' | 'flat'>) {
+  return [
+    { title: '工位 ID', dataIndex: 'nodeId', key: 'nodeId', width: 100 },
+    {
+      title: 'OEE',
+      dataIndex: 'oee',
+      key: 'oee',
+      render: (v: number, record: any) => {
+        const color = v >= 0.85 ? '#52c41a' : v >= 0.70 ? '#faad14' : '#f5222d';
+        const trend = trendMap[record.nodeId] || 'flat';
+        const arrow = trend === 'up' ? <ArrowUpOutlined style={{ color: '#52c41a', marginLeft: 4 }} />
+          : trend === 'down' ? <ArrowDownOutlined style={{ color: '#f5222d', marginLeft: 4 }} />
+          : <MinusOutlined style={{ color: '#999', marginLeft: 4 }} />;
+        return <span><Tag color={color}>{(v * 100).toFixed(1)}%</Tag>{arrow}</span>;
+      },
     },
-  },
-  {
-    title: '吞吐量',
-    dataIndex: 'throughput',
-    key: 'throughput',
-    render: (v: number) => `${v.toFixed(0)} 件/h`,
-  },
-  {
-    title: '利用率',
-    dataIndex: 'utilization',
-    key: 'utilization',
-    render: (v: number) => `${(v * 100).toFixed(1)}%`,
-  },
-  {
-    title: '不良率',
-    dataIndex: 'defectRate',
-    key: 'defectRate',
-    render: (v: number) => {
-      const color = v <= 0.02 ? 'green' : v <= 0.05 ? 'orange' : 'red';
-      return <Tag color={color}>{(v * 100).toFixed(2)}%</Tag>;
+    {
+      title: '吞吐量',
+      dataIndex: 'throughput',
+      key: 'throughput',
+      render: (v: number) => `${v.toFixed(0)} 件/h`,
     },
-  },
-  { title: '在制品', dataIndex: 'wip', key: 'wip' },
-];
+    {
+      title: '利用率',
+      dataIndex: 'utilization',
+      key: 'utilization',
+      render: (v: number) => `${(v * 100).toFixed(1)}%`,
+    },
+    {
+      title: '不良率',
+      dataIndex: 'defectRate',
+      key: 'defectRate',
+      render: (v: number) => {
+        const color = v <= 0.02 ? 'green' : v <= 0.05 ? 'orange' : 'red';
+        return <Tag color={color}>{(v * 100).toFixed(2)}%</Tag>;
+      },
+    },
+    { title: '在制品', dataIndex: 'wip', key: 'wip' },
+  ];
+}
 
 // ============================================================
 //  Severity helpers
@@ -193,7 +202,9 @@ function BottleneckCard({
     );
   }
 
-  const severityPercent = Math.round((info.severity || 0) * 100);
+  // severityBn = 瓶颈严重度（避免与事件级 severity 字段冲突）
+  const bnSeverity = (info as any).severityBn || info.severity || 0;
+  const severityPercent = Math.round((typeof bnSeverity === 'number' ? bnSeverity : 0) * 100);
   const sevColor = severityPercent > 30 ? 'exception' : severityPercent > 15 ? 'normal' : 'success';
 
   return (
@@ -338,6 +349,66 @@ function OptimizationCard({ info }: { info: OptimizationInfo | null }) {
 }
 
 // ============================================================
+//  AI Compare Panel (Phase 8)
+// ============================================================
+
+function AIComparePanel() {
+  const [loading, setLoading] = useState(false);
+  const [results, setResults] = useState<Record<string, any> | null>(null);
+
+  const handleCompare = () => {
+    setLoading(true);
+    fetch('http://localhost:8000/ai/compare', { method: 'POST' })
+      .then(r => r.json())
+      .then(data => { setResults(data.results); })
+      .catch(() => message.error('对比请求失败'))
+      .finally(() => setLoading(false));
+  };
+
+  return (
+    <Card
+      title={<span><RobotOutlined /> AI 模型对比分析</span>}
+      style={{ marginBottom: 16 }}
+      extra={
+        <Button size="small" type="primary" loading={loading} onClick={handleCompare} icon={<ThunderboltOutlined />}>
+          执行对比
+        </Button>
+      }
+    >
+      {!results ? (
+        <Text type="secondary">点击"执行对比"按钮，查看规则引擎与 AI 模型对同一数据的分析差异</Text>
+      ) : (
+        <Row gutter={16}>
+          {Object.entries(results).map(([name, info]: [string, any]) => {
+            const isAI = info.ai_analyzed;
+            const icon = name === 'mock' ? <SettingOutlined /> : <RobotOutlined />;
+            return (
+              <Col span={8} key={name}>
+                <Card size="small" style={{ background: isAI ? '#f6ffed' : '#fafafa' }}>
+                  <Space direction="vertical" style={{ width: '100%' }}>
+                    <Space>
+                      {icon}
+                      <Text strong>{name === 'mock' ? '规则引擎' : name === 'tongyi' ? '通义千问' : 'DeepSeek'}</Text>
+                      <Tag color={isAI ? 'green' : 'orange'}>{isAI ? 'AI 分析' : '规则降级'}</Tag>
+                    </Space>
+                    <Tag color={info.overall_status === 'normal' ? 'green' : info.overall_status === 'warn' ? 'orange' : 'red'}>
+                      {info.overall_status}
+                    </Tag>
+                    <Text type="secondary" style={{ fontSize: 12 }}>异常数: {info.anomaly_count}</Text>
+                    <Text type="secondary" style={{ fontSize: 12 }}>耗时: {info.elapsed_ms}ms</Text>
+                    <Text style={{ fontSize: 12 }}>{info.summary}</Text>
+                  </Space>
+                </Card>
+              </Col>
+            );
+          })}
+        </Row>
+      )}
+    </Card>
+  );
+}
+
+// ============================================================
 //  Schedule Gantt (Phase 7)
 // ============================================================
 
@@ -460,9 +531,22 @@ function Dashboard() {
   const [aiAnalyzed, setAiAnalyzed] = useState(false);
   const [optimizations, setOptimizations] = useState<string[]>([]);
 
+  // 趋势追踪（Phase 8）
+  const [trendMap, setTrendMap] = useState<Record<string, 'up' | 'down' | 'flat'>>({});
+
   useEffect(() => {
     const unsub1 = subscribe('MetricsCollected', (payload) => {
-      updateMetrics(payload as unknown as MetricsEntry);
+      const entry = payload as unknown as MetricsEntry;
+      // 追踪 OEE 趋势
+      setTrendMap(prev => {
+        const prevOee = (prev as any)[`__oee_${entry.nodeId}`];
+        (prev as any)[`__oee_${entry.nodeId}`] = entry.oee;
+        const dir = prevOee === undefined ? 'flat'
+          : entry.oee > prevOee + 0.02 ? 'up'
+          : entry.oee < prevOee - 0.02 ? 'down' : 'flat';
+        return { ...prev, [entry.nodeId]: dir };
+      });
+      updateMetrics(entry);
     });
     const unsub2 = subscribe('AnomalyDetected', (payload) => {
       addAlert(payload as unknown as AlertEntry);
@@ -556,6 +640,9 @@ function Dashboard() {
           switching={switching}
         />
 
+        {/* AI 模型对比 — Phase 8 */}
+        <AIComparePanel />
+
         {/* 瓶颈卡片 + 优化建议 */}
         <BottleneckCard info={bottleneck} optimizations={optimizations} />
 
@@ -573,7 +660,7 @@ function Dashboard() {
         >
           <Table
             dataSource={metrics}
-            columns={columns}
+            columns={makeColumns(trendMap)}
             rowKey="nodeId"
             pagination={false}
             size="middle"

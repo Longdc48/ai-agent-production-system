@@ -102,6 +102,7 @@ class OpenAICompatibleAdapter(AIAdapter):
         self,
         station_metrics: list,
         baseline,
+        trend_data: dict[str, list] | None = None,
     ) -> dict:
         """异常检测（Template Method 核心）。
 
@@ -116,7 +117,7 @@ class OpenAICompatibleAdapter(AIAdapter):
             return await self._rule_based_detect(station_metrics)
 
         try:
-            result = await self._call_llm(station_metrics, baseline)
+            result = await self._call_llm(station_metrics, baseline, trend_data)
             return result
         except Exception as exc:
             logger.warning(
@@ -124,9 +125,9 @@ class OpenAICompatibleAdapter(AIAdapter):
             )
             return await self._rule_based_detect(station_metrics)
 
-    async def _call_llm(self, station_metrics: list, baseline) -> dict:
+    async def _call_llm(self, station_metrics: list, baseline, trend_data=None) -> dict:
         """调用 OpenAI 兼容 API 进行异常检测。"""
-        prompt = self._build_prompt(station_metrics, baseline)
+        prompt = self._build_prompt(station_metrics, baseline, trend_data)
 
         client = await self._get_client()
         response = await client.post(
@@ -150,9 +151,9 @@ class OpenAICompatibleAdapter(AIAdapter):
         parsed = self._parse_llm_response(content, len(station_metrics))
         return parsed
 
-    def _build_prompt(self, station_metrics: list, baseline) -> str:
-        """构造分析 Prompt（通用模板）。"""
-        lines = ["请分析以下 SMT 产线工位的实时指标，检测是否存在异常：", ""]
+    def _build_prompt(self, station_metrics: list, baseline, trend_data=None) -> str:
+        """构造分析 Prompt（含趋势数据）。"""
+        lines = ["请分析以下 SMT 产线工位的实时指标和近期趋势，检测是否存在异常：", ""]
 
         if baseline:
             lines.append("## 历史基线（过去 24 小时）")
@@ -171,6 +172,27 @@ class OpenAICompatibleAdapter(AIAdapter):
             lines.append(f"- 不良率: {s.defect_rate:.2%}")
             lines.append(f"- 在制品: {s.wip} 件")
             lines.append(f"- 设备状态: {s.machine_status}")
+
+            # —— 趋势数据 ——
+            if trend_data and s.node_id in trend_data:
+                history = trend_data[s.node_id]
+                if history:
+                    lines.append(f"- **最近 {len(history)} 周期趋势**:")
+                    oees = [f"{h['oee']:.1%}" for h in history]
+                    lines.append(f"  OEE: {' → '.join(oees)}")
+                    defects = [f"{h['defect_rate']:.2%}" for h in history]
+                    lines.append(f"  不良率: {' → '.join(defects)}")
+                    wips = [str(h['wip']) for h in history]
+                    lines.append(f"  WIP: {' → '.join(wips)}")
+
+                    # 趋势方向提示
+                    if len(history) >= 2:
+                        first_oee = history[0]['oee']
+                        last_oee = history[-1]['oee']
+                        if last_oee < first_oee - 0.03:
+                            lines.append(f"  ⚠ 趋势: OEE 持续下降（{first_oee:.1%}→{last_oee:.1%}），疑似渐进性恶化")
+                        elif last_oee > first_oee + 0.03:
+                            lines.append(f"  ✅ 趋势: OEE 持续回升（{first_oee:.1%}→{last_oee:.1%}），恢复中")
             lines.append("")
 
         lines.append("## 告警阈值")
@@ -178,6 +200,11 @@ class OpenAICompatibleAdapter(AIAdapter):
         lines.append(f"- OEE 临界: <{self._thresholds.get('oee_critical', 0.70):.0%}")
         lines.append(f"- 不良率预警: >{self._thresholds.get('defect_rate_warn', 0.02):.0%}")
         lines.append(f"- 不良率临界: >{self._thresholds.get('defect_rate_critical', 0.05):.0%}")
+        lines.append("")
+        lines.append("**重要提示**: 不仅要看当前值是否超标，还要结合趋势方向判断根因。")
+        lines.append("- 持续下降趋势 → 渐进性恶化，建议预防性维护")
+        lines.append("- 突然单点异常 → 突发故障，建议立即排查")
+        lines.append("- 多指标联动异常 → 系统性瓶颈，建议全流程分析")
 
         return "\n".join(lines)
 

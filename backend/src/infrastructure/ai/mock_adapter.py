@@ -75,8 +75,9 @@ class MockAdapter(AIAdapter):
 
     async def detect_anomaly(
         self,
-        station_metrics: list,   # list[MetricsSnapshot]
-        baseline,                 # MetricsBaseline
+        station_metrics: list,
+        baseline,
+        trend_data: dict[str, list] | None = None,
     ) -> dict:
         """基于阈值的异常检测。
 

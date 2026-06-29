@@ -32,6 +32,7 @@ class AIAdapter(ABC):
         self,
         station_metrics: list,   # list[MetricsSnapshot]
         baseline,                 # MetricsBaseline
+        trend_data: dict[str, list] | None = None,  # {node_id: [{oee, throughput, ...}, ...]}
     ) -> dict:
         """异常检测 —— MonitorAgent.analyze() 调用。
 

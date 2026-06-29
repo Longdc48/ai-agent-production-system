@@ -153,9 +153,9 @@ perceive() → [审计] → analyze() → [审计+重试]
 
 | 交付物 | 数量 | 验证结果 |
 |--------|------|---------|
-| 后端 Python 源文件 | 17 个 | 全部可导入 |
-| 前端 TypeScript 源文件 | 5 个 | `npm run build` 通过 |
-| 单元测试 | **32 个** | **32/32 全部通过**（2.35s） |
+| 后端 Python 源文件 | 17 个（含 __init__.py） | 全部可导入 |
+| 前端 TypeScript 源文件 | 5 个（App + 2 Store + 1 Hook + main） | `npm run build` 通过 |
+| 单元测试 | **32 个**（3 文件） | **32/32 全部通过**（2.35s） |
 | YAML 配置 | 1 个 | 加载正常 |
 | 一键启动脚本 | 3 个 | 后端 /health 返回 `{"status":"ok"}` |
 | 设计模式落地 | **5 种** | Template Method · Strategy · Composite · Observer · Chain of Responsibility |

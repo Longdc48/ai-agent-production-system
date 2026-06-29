@@ -103,7 +103,15 @@ class MonitorAgent(BaseAgent):
             defect_rate_p95=0.03,
         )
 
-        anomaly_report = await self._ai_adapter.detect_anomaly(stations, baseline)
+        # 获取趋势数据
+        trend_data: dict[str, list] = {}
+        if hasattr(self._data_source, "get_trend_data"):
+            for s in stations:
+                trend_data[s.node_id] = self._data_source.get_trend_data(s.node_id, cycles=5)
+
+        anomaly_report = await self._ai_adapter.detect_anomaly(
+            stations, baseline, trend_data=trend_data if trend_data else None
+        )
 
         # —— 维度 2: 瓶颈检测策略 ——
         bottlenecks: list = []
