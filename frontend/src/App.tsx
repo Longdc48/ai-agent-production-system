@@ -9,8 +9,8 @@
  * - Zustand 状态管理
  */
 
-import { useEffect } from 'react';
-import { Table, Timeline, Tag, Card, Typography, Layout, Space, Progress, Row, Col } from 'antd';
+import { useEffect, useState } from 'react';
+import { Table, Timeline, Tag, Card, Typography, Layout, Space, Progress, Row, Col, Select } from 'antd';
 import {
   WarningOutlined,
   CheckCircleOutlined,
@@ -18,6 +18,7 @@ import {
   SyncOutlined,
   AlertOutlined,
   DashboardOutlined,
+  RobotOutlined,
 } from '@ant-design/icons';
 import { useMetricsStore } from './stores/metrics-store';
 import type { MetricsEntry } from './stores/metrics-store';
@@ -156,10 +157,21 @@ function BottleneckCard({ info }: { info: BottleneckInfo | null }) {
 //  Dashboard
 // ============================================================
 
+// ============================================================
+//  AI Model Selector
+// ============================================================
+
+const AI_MODELS = [
+  { value: 'mock', label: 'Mock (规则引擎)' },
+  { value: 'tongyi', label: '通义千问 (Qwen)' },
+  { value: 'deepseek', label: 'DeepSeek' },
+];
+
 function Dashboard() {
   const { metrics, updateMetrics } = useMetricsStore();
   const { alerts, addAlert, dismissAlert } = useAlertStore();
   const { current: bottleneck, updateBottleneck } = useBottleneckStore();
+  const [aiModel, setAiModel] = useState('mock');
 
   // WebSocket 连接
   const wsUrl = `ws://${window.location.hostname}:8000/ws`;
@@ -185,6 +197,16 @@ function Dashboard() {
   // 连接状态
   const wsStatus = wsUrl ? 'connected' : 'disconnected';
 
+  // 加载当前 AI 模型状态
+  useEffect(() => {
+    fetch('http://localhost:8000/scenario/status')
+      .then(r => r.json())
+      .then(data => {
+        if (data.adapter) setAiModel(data.adapter);
+      })
+      .catch(() => {});
+  }, []);
+
   return (
     <Layout style={{ minHeight: '100vh' }}>
       <Header
@@ -198,10 +220,22 @@ function Dashboard() {
         <Title level={4} style={{ color: '#fff', margin: 0 }}>
           🏭 SMT 产线监控面板
         </Title>
-        <Space>
+        <Space size="middle">
+          {/* AI 模型选择器 — Phase 4 新增 */}
+          <Space size={4}>
+            <RobotOutlined style={{ color: '#52c41a' }} />
+            <Select
+              value={aiModel}
+              onChange={setAiModel}
+              size="small"
+              style={{ width: 160 }}
+              options={AI_MODELS}
+              popupMatchSelectWidth={false}
+            />
+          </Space>
           <SyncOutlined spin style={{ color: '#52c41a' }} />
           <Text style={{ color: 'rgba(255,255,255,0.65)', fontSize: 12 }}>
-            WebSocket {wsStatus}
+            WS {wsStatus}
           </Text>
         </Space>
       </Header>

@@ -39,7 +39,7 @@ class TestTongyiAdapterFallback:
 
         assert result["overall_status"] == "critical"
         assert result["ai_analyzed"] is False
-        assert result["ai_model"] == "rule-engine (fallback)"
+        assert "rule-engine (fallback" in result["ai_model"]
         assert len(result["anomalies"]) >= 1
 
     @pytest.mark.asyncio

@@ -41,7 +41,14 @@ simulator:
 
 # —— AI 适配器 ——
 ai:
-  adapter: "mock"                 # mock | tongyi | wenxin
-  # api_key: "sk-xxxxxxxx"        # 通义千问 API Key（优先使用环境变量 DASHSCOPE_API_KEY）
-  model: "qwen-turbo"             # qwen-turbo | qwen-plus | qwen-max
+  adapter: "mock"                 # mock | tongyi | deepseek
+  model: "qwen-turbo"             # 默认模型
   timeout: 30                     # API 超时（秒）
+  # API Keys（优先使用环境变量）:
+  #   tongyi:  DASHSCOPE_API_KEY
+  #   deepseek: DEEPSEEK_API_KEY
+  adapters:
+    tongyi:
+      model: "qwen-turbo"         # qwen-turbo | qwen-plus | qwen-max
+    deepseek:
+      model: "deepseek-chat"      # deepseek-chat | deepseek-reasoner

@@ -57,18 +57,25 @@ _current_ai_adapter = None
 def _create_ai_adapter(config_engine: ConfigEngine, thresholds: dict):
     """根据 YAML 配置创建对应的 AI Adapter。"""
     adapter_type = config_engine.get("ai", "adapter", default="mock")
-    api_key = config_engine.get("ai", "api_key", default=None)
-    model = config_engine.get("ai", "model", default="qwen-turbo")
     timeout = config_engine.get("ai", "timeout", default=30)
 
     if adapter_type == "tongyi":
         from infrastructure.ai.tongyi_adapter import TongyiAdapter
+        model = config_engine.get("ai", "adapters", "tongyi", "model", default="qwen-turbo")
+        api_key = config_engine.get("ai", "api_key", default=None)
         logger.info("Using TongyiAdapter (model=%s)", model)
         return TongyiAdapter(
-            api_key=api_key,
-            model=model,
-            thresholds=thresholds,
-            timeout=timeout,
+            api_key=api_key, model=model,
+            thresholds=thresholds, timeout=timeout,
+        )
+    elif adapter_type == "deepseek":
+        from infrastructure.ai.deepseek_adapter import DeepSeekAdapter
+        model = config_engine.get("ai", "adapters", "deepseek", "model", default="deepseek-chat")
+        api_key = config_engine.get("ai", "api_key", default=None)
+        logger.info("Using DeepSeekAdapter (model=%s)", model)
+        return DeepSeekAdapter(
+            api_key=api_key, model=model,
+            thresholds=thresholds, timeout=timeout,
         )
     else:
         from infrastructure.ai.mock_adapter import MockAdapter
@@ -288,13 +295,80 @@ def create_app() -> FastAPI:
         from infrastructure.datasource.production_simulator import SCENARIO_PROFILES
 
         profile = config_engine.get("simulator", "profile", default="normal-operation")
+        adapter_name = type(_current_ai_adapter).__name__ if _current_ai_adapter else "none"
         return {
             "profile": profile,
             "description": SCENARIO_PROFILES.get(profile, {}).get("description", ""),
             "adapter": config_engine.get("ai", "adapter", default="mock"),
-            "model": config_engine.get("ai", "model", default="qwen-turbo"),
+            "adapter_class": adapter_name,
+            "model": config_engine.get("ai", "adapters", "tongyi", "model", default="qwen-turbo"),
             "available_profiles": list(SCENARIO_PROFILES.keys()),
-            "available_adapters": ["mock", "tongyi"],
+            "available_adapters": ["mock", "tongyi", "deepseek"],
+        }
+
+    @app.post("/ai/compare")
+    async def compare_ai_models():
+        """多模型对比分析 —— 同一条数据同时发给两个 LLM，返回对比报告。
+
+        用于演示 Adapter 模式的多实现优势：
+        同一个 AIAdapter 接口，不同后端得出各自的分析结论。
+        """
+        from infrastructure.ai.tongyi_adapter import TongyiAdapter
+        from infrastructure.ai.deepseek_adapter import DeepSeekAdapter
+        from infrastructure.ai.mock_adapter import MockAdapter
+        from domain.metrics.baseline import MetricsBaseline
+        import time
+
+        # 获取最新指标
+        if _simulator is None:
+            return {"error": "Simulator not initialized"}
+
+        all_metrics = await _simulator.get_all_metrics()
+        stations = list(all_metrics.values())
+        baseline = MetricsBaseline(
+            oee_mean=0.88, oee_std=0.05,
+            throughput_mean=100.0, defect_rate_p95=0.03,
+        )
+
+        thresholds = config_engine.get("monitor", "thresholds", default={})
+
+        # 并行调用三个适配器
+        results = {}
+        adapters_to_test = {
+            "mock": MockAdapter(thresholds=thresholds),
+            "tongyi": TongyiAdapter(
+                api_key=config_engine.get("ai", "api_key", default=None),
+                model=config_engine.get("ai", "adapters", "tongyi", "model", default="qwen-turbo"),
+                thresholds=thresholds,
+            ),
+            "deepseek": DeepSeekAdapter(
+                api_key=config_engine.get("ai", "api_key", default=None),
+                model=config_engine.get("ai", "adapters", "deepseek", "model", default="deepseek-chat"),
+                thresholds=thresholds,
+            ),
+        }
+
+        for name, adapter in adapters_to_test.items():
+            t0 = time.monotonic()
+            try:
+                result = await adapter.detect_anomaly(stations, baseline)
+            except Exception as exc:
+                result = {"error": str(exc), "overall_status": "unknown"}
+            elapsed = round((time.monotonic() - t0) * 1000, 1)
+            results[name] = {
+                "overall_status": result.get("overall_status", "unknown"),
+                "anomaly_count": len(result.get("anomalies", [])),
+                "summary": result.get("summary", ""),
+                "ai_analyzed": result.get("ai_analyzed", False),
+                "elapsed_ms": elapsed,
+            }
+            # 关闭 HTTP 客户端
+            if hasattr(adapter, "close"):
+                await adapter.close()
+
+        return {
+            "station_count": len(stations),
+            "results": results,
         }
 
     # —— WebSocket 端点 ——
