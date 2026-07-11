@@ -303,7 +303,7 @@ class MonitorAgent(BaseAgent):
                 payload={
                     "stationId": bn["node_id"],
                     "stationName": bn["node_name"],
-                    "severityBn": bn["severity"],
+                    "severity": bn["severity"],      # 瓶颈严重度 0.0~1.0
                     "cause": bn["cause"],
                     "summary": f"瓶颈工位: {bn['node_name']} — {bn['cause']}",
                     "aiProvider": ai_provider,

@@ -157,6 +157,7 @@ class ProductionSimulator(DataSource):
                 self._trend_history[snapshot.node_id] = self._trend_history[snapshot.node_id][-20:]
 
             # —— 为每个工位发布独立的 MetricsCollected 事件（包含完整指标） ——
+            station_name = st_cfg.get("name", snapshot.node_id)
             await self._event_bus.publish(MetricsCollected(
                 source="ProductionSimulator",
                 payload={
@@ -167,6 +168,12 @@ class ProductionSimulator(DataSource):
                     "utilization": snapshot.utilization,
                     "defectRate": snapshot.defect_rate,
                     "wip": snapshot.wip,
+                    "summary": (
+                        f"{station_name}({snapshot.node_id}) "
+                        f"OEE={snapshot.oee:.1%} "
+                        f"产量={snapshot.throughput:.0f}件/h "
+                        f"不良率={snapshot.defect_rate:.2%}"
+                    ),
                 },
             ))
 

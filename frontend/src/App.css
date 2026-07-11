@@ -1,1 +1,36 @@
-/* MVP Dashboard — 最小样式，主要样式由 Ant Design 提供 */
+/* Dashboard — 全局布局微调 */
+
+/* Header 品牌色 */
+.ant-layout-header {
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
+  position: sticky;
+  top: 0;
+  z-index: 100;
+}
+
+/* Tab 页签间距 */
+.ant-tabs-tab {
+  font-size: 15px;
+}
+
+/* 卡片统一样式 */
+.ant-card {
+  border-radius: 6px;
+}
+
+/* 指标表格行高亮 */
+.ant-table-row:hover > td {
+  background: #e6f7ff !important;
+}
+
+/* 事件流滚动条美化 */
+::-webkit-scrollbar {
+  width: 6px;
+}
+::-webkit-scrollbar-thumb {
+  background: #d9d9d9;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #bfbfbf;
+}

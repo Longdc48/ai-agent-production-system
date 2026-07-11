@@ -50,6 +50,7 @@ _monitor_agent = None
 _optim_agent = None
 _schedule_agent = None
 _current_ai_adapter = None
+_strategy_registry = None  # StrategyRegistry — 策略模式的可演示基础设施
 
 
 # ============================================================
@@ -146,14 +147,33 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     ai_adapter = _create_ai_adapter(config_engine, thresholds)
     _current_ai_adapter = ai_adapter
 
-    # 4. 创建多瓶颈检测策略（Phase 6：3 种策略）
+    # 4. 创建多瓶颈检测策略 + 策略注册表（Strategy 模式可演示基础设施）
+    from strategies.registry import StrategyRegistry
     from strategies.bottleneck.throughput_detector import ThroughputDetector
     from strategies.bottleneck.queue_length_detector import QueueLengthDetector
     from strategies.bottleneck.utilization_detector import UtilizationDetector
-    bottleneck_detector = ThroughputDetector(min_severity_threshold=0.05)
-    queue_detector = QueueLengthDetector(ratio_threshold=0.7)
-    util_detector = UtilizationDetector(utilization_threshold=0.90)
-    logger.info("Bottleneck strategies: Throughput + QueueLength + Utilization")
+    from strategies.scheduling.fifo_strategy import FIFOSchedulingStrategy
+    from strategies.scheduling.priority_strategy import PrioritySchedulingStrategy
+
+    global _strategy_registry
+    _strategy_registry = StrategyRegistry()
+
+    # 注册 3 种瓶颈检测策略
+    _strategy_registry.register_bottleneck(ThroughputDetector(min_severity_threshold=0.05))
+    _strategy_registry.register_bottleneck(QueueLengthDetector(ratio_threshold=0.7))
+    _strategy_registry.register_bottleneck(UtilizationDetector(utilization_threshold=0.90))
+
+    # 注册 2 种调度策略（FIFO + Priority — 形成对比）
+    _strategy_registry.register_scheduling(FIFOSchedulingStrategy())
+    _strategy_registry.register_scheduling(PrioritySchedulingStrategy())
+
+    # 默认使用吞吐量检测 + FIFO 调度
+    bottleneck_detector = _strategy_registry.get_active_bottleneck()
+    logger.info(
+        "Strategy Registry: %d bottleneck + %d scheduling strategies",
+        len(_strategy_registry.list_bottleneck_strategies()),
+        len(_strategy_registry.list_scheduling_strategies()),
+    )
 
     # 5. 创建 MonitorAgent
     cooldown = config_engine.get("monitor", "cooldown_seconds", default=900)
@@ -182,9 +202,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("OptimAgent: id=%s, adapter=%s", _optim_agent.agent_id, type(ai_adapter).__name__)
 
     # 7. 创建 ScheduleAgent（Phase 7：任务调度）
-    from strategies.scheduling.fifo_strategy import FIFOSchedulingStrategy
     from agents.schedule_agent import ScheduleAgent
-    _schedule_strategy = FIFOSchedulingStrategy()
+    _schedule_strategy = _strategy_registry.get_active_scheduling()
     _schedule_agent = ScheduleAgent(
         agent_id="sched-001",
         scheduling_strategy=_schedule_strategy,
@@ -231,13 +250,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             # 当检测到瓶颈时，触发优化分析
             bottlenecks = result.decision.get("bottlenecks", [])
             if bottlenecks and _optim_agent:
-                top_bn = bottlenecks[0]
-                # 运行额外瓶颈检测策略
+                # 运行所有瓶颈检测策略（通过 StrategyRegistry 统一管理）
                 all_bottlenecks = list(bottlenecks)
                 try:
                     nodes = _build_nodes_from_snapshots(snapshots)
-                    all_bottlenecks += queue_detector.detect(nodes)
-                    all_bottlenecks += util_detector.detect(nodes)
+                    # ★ 遍历注册表中所有瓶颈策略（不再硬编码）
+                    for strategy_info in _strategy_registry.list_bottleneck_strategies():
+                        strategy = _strategy_registry.get_bottleneck(strategy_info["name"])
+                        if strategy and not strategy_info["active"]:
+                            # 非活跃策略也运行（用于全面检测）
+                            extra = strategy.detect(nodes)
+                            all_bottlenecks += extra
                 except Exception as exc:
                     logger.debug("Extra bottleneck detection skipped: %s", exc)
 
@@ -538,6 +561,232 @@ def create_app() -> FastAPI:
         return {
             "station_count": len(stations),
             "results": results,
+        }
+
+    # —— 策略管理端点（Strategy 模式可演示基础设施） ——
+
+    @app.get("/strategy/status")
+    async def strategy_status():
+        """获取所有策略及其活跃状态。
+
+        演示用途：Dashboard 展示当前使用的策略，支持下拉切换。
+        """
+        if _strategy_registry is None:
+            return {"error": "Strategy registry not initialized"}
+        return _strategy_registry.get_status()
+
+    @app.post("/strategy/bottleneck/switch")
+    async def switch_bottleneck_strategy(request: dict):
+        """切换瓶颈检测策略（无需重启）。
+
+        Body: {"strategy": "throughput-detector" | "queue-length-detector" | "utilization-detector"}
+
+        演示用途：一键切换瓶颈检测算法，Dashboard 上的瓶颈卡片会随之变化。
+        """
+        if _strategy_registry is None:
+            return {"error": "Strategy registry not initialized"}
+
+        target = request.get("strategy", "")
+        try:
+            strategy = _strategy_registry.set_active_bottleneck(target)
+            # 更新 MonitorAgent 使用的瓶颈策略
+            if _monitor_agent:
+                _monitor_agent._bottleneck_strategy = strategy
+
+            return {
+                "status": "switched",
+                "strategy": target,
+                "display_name": strategy.display_name,
+                "available": [
+                    s["name"] for s in _strategy_registry.list_bottleneck_strategies()
+                ],
+            }
+        except ValueError as e:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=400, content={"error": str(e)})
+
+    @app.post("/strategy/scheduling/switch")
+    async def switch_scheduling_strategy(request: dict):
+        """切换调度策略（无需重启）。
+
+        Body: {"strategy": "fifo" | "priority"}
+
+        演示用途：一键在 FIFO 和优先级排程之间切换，
+        甘特图的订单顺序会立即变化。
+        """
+        if _strategy_registry is None:
+            return {"error": "Strategy registry not initialized"}
+
+        target = request.get("strategy", "")
+        try:
+            strategy = _strategy_registry.set_active_scheduling(target)
+            # 更新 ScheduleAgent 使用的调度策略
+            if _schedule_agent:
+                _schedule_agent._scheduling_strategy = strategy
+
+            # 立即触发一次重新排程
+            if _schedule_agent and _simulator:
+                from agents.agent_context import AgentContext, TriggerType
+                station_configs = [
+                    {"id": s.node_id, "name": s.node_id, "cycle_time": s.cycle_time}
+                    for s in (await _simulator.get_all_metrics()).values()
+                ]
+                ctx = AgentContext(
+                    agent_id="sched-001",
+                    trigger=TriggerType.EVENT,
+                    timeout=30.0,
+                    metadata={"stations": station_configs},
+                )
+                asyncio.create_task(_schedule_agent.execute(ctx))
+
+            return {
+                "status": "switched",
+                "strategy": target,
+                "display_name": strategy.display_name,
+                "available": [
+                    s["name"] for s in _strategy_registry.list_scheduling_strategies()
+                ],
+            }
+        except ValueError as e:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=400, content={"error": str(e)})
+
+    @app.post("/strategy/compare")
+    async def compare_strategies():
+        """策略对比分析 —— 同一批数据跑所有策略，返回对比结果。
+
+        演示用途：直观展示不同策略对同一批数据的输出差异。
+        瓶颈检测：3 种策略各自找到的瓶颈
+        调度排程：2 种策略各自的甘特图 + 质量评分
+        """
+        if _strategy_registry is None or _simulator is None:
+            return {"error": "System not initialized"}
+
+        import time
+
+        all_metrics = await _simulator.get_all_metrics()
+        stations = list(all_metrics.values())
+        nodes = _build_nodes_from_snapshots(stations)
+
+        # —— 瓶颈检测对比 ——
+        bottleneck_comparison = {}
+        for info in _strategy_registry.list_bottleneck_strategies():
+            strategy = _strategy_registry.get_bottleneck(info["name"])
+            if strategy is None:
+                continue
+            t0 = time.monotonic()
+            try:
+                results = strategy.detect(nodes)
+            except Exception as exc:
+                results = []
+            elapsed = round((time.monotonic() - t0) * 1000, 1)
+            bottleneck_comparison[info["name"]] = {
+                "display_name": strategy.display_name,
+                "bottleneck_count": len(results),
+                "top_bottleneck": (
+                    {
+                        "node_id": results[0].node_id,
+                        "node_name": results[0].node_name,
+                        "severity": results[0].severity,
+                        "cause": results[0].cause,
+                    }
+                    if results
+                    else None
+                ),
+                "elapsed_ms": elapsed,
+            }
+
+        # —— 调度对比 ——
+        from datetime import datetime as _dt, timezone as _tz
+        from domain.entities.order_and_task import Order, OrderStatus
+        import uuid as _uuid
+        _now = _dt.now(_tz.utc)
+        demo_orders = [
+            Order(
+                id=f"CMP-{_uuid.uuid4().hex[:6].upper()}",
+                product_id="PCB-A100",
+                product_name="工控主板 PCB-A100",
+                quantity=10,
+                deadline=_now.replace(hour=_now.hour + 2),
+                priority=0,
+                status=OrderStatus.PENDING,
+            ),
+            Order(
+                id=f"CMP-{_uuid.uuid4().hex[:6].upper()}",
+                product_id="PCB-B200",
+                product_name="电源模块 PCB-B200",
+                quantity=15,
+                deadline=_now.replace(hour=_now.hour + 1),
+                priority=1,
+                status=OrderStatus.PENDING,
+            ),
+        ]
+
+        station_configs = [
+            {"id": s.node_id, "name": s.node_id, "cycle_time": s.cycle_time}
+            for s in stations
+        ]
+
+        scheduling_comparison = {}
+        for info in _strategy_registry.list_scheduling_strategies():
+            strategy = _strategy_registry.get_scheduling(info["name"])
+            if strategy is None:
+                continue
+            t0 = time.monotonic()
+            try:
+                tasks = strategy.schedule(demo_orders, station_configs)
+                quality = strategy.evaluate_quality(tasks)
+            except Exception as exc:
+                tasks = []
+                quality = {"error": str(exc)}
+            elapsed = round((time.monotonic() - t0) * 1000, 1)
+            scheduling_comparison[info["name"]] = {
+                "display_name": strategy.display_name,
+                "task_count": len(tasks),
+                "quality": quality,
+                "first_order": tasks[0]["orderId"] if tasks else None,
+                "elapsed_ms": elapsed,
+            }
+
+        return {
+            "station_count": len(stations),
+            "bottleneck_comparison": bottleneck_comparison,
+            "scheduling_comparison": scheduling_comparison,
+        }
+
+    # —— 事件日志端点（Observer 模式可演示基础设施） ——
+
+    @app.get("/events/log")
+    async def get_event_log(limit: int = 50, event_type: str | None = None):
+        """获取事件总线中的历史事件。
+
+        演示用途：展示观察者模式的完整事件链路，
+        Dashboard 上的 EventFlowPanel 通过此端点获取初始事件列表，
+        后续通过 WebSocket 实时增量更新。
+
+        Query params:
+            limit: 返回最近 N 条事件（默认 50）
+            event_type: 按类型过滤（可选，如 "AnomalyDetected"）
+        """
+        events = event_bus.get_events(event_type=event_type, limit=limit)
+        return {
+            "total_published": len(event_bus._events_store),
+            "events": [
+                {
+                    "event_id": e.event_id,
+                    "event_type": e.event_type,
+                    "source": e.source,
+                    "severity": e.severity,
+                    "occurred_at": e.occurred_at.isoformat(),
+                    "summary": (
+                        e.payload.get("summary", "")
+                        or e.payload.get("stationName", "")
+                        or e.payload.get("stationId", "")
+                        or str(e.payload)[:80]
+                    ),
+                }
+                for e in events
+            ],
         }
 
     # —— WebSocket 端点 ——

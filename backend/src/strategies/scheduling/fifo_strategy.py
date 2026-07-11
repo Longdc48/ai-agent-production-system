@@ -71,7 +71,12 @@ class FIFOSchedulingStrategy(ISchedulingStrategy):
     def evaluate_quality(self, tasks: list[dict]) -> dict:
         """评估排程质量。"""
         if not tasks:
-            return {"on_time_rate": 1.0, "load_balance": 1.0, "total_makespan": 0, "score": 1.0}
+            return {
+                "on_time_rate": 1.0,
+                "load_balance": 1.0,
+                "total_makespan_minutes": 0,
+                "score": 1.0,
+            }
 
         # 总完工时间
         all_ends = []
